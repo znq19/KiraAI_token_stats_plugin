@@ -29,6 +29,7 @@
 
 import asyncio
 import base64
+from collections import deque
 import html
 import json
 import os
@@ -1024,6 +1025,7 @@ class TokenStatsPlugin(BasePlugin):
         self._bg_last = ""   # 渲染链路最近一次解析结果（同步构建时兜底用）
         self._bg_last_served = ""   # 最近一次通过 /bg-random 下发给浏览器的图（下载用）
         self._bg_served: dict[str, float] = {}   # 近期下发过的图 URL → 时间（下载校验，防货不对版/SSRF）
+        self._bg_tokens: dict[str, str] = {}     # 下发请求的 t= → 库文件名（同 URL 多张时精确下载）
         self._bg_file_for = ""      # 背景库里最近那张图对应的原始 URL
         self._bg_last_file: Path | None = None   # 背景图本地缓存（工具结果/下载用）
 
@@ -1083,6 +1085,7 @@ class TokenStatsPlugin(BasePlugin):
         self._cur_channel = "默认渠道"
         self._cur_model = "未知"
         self._last_round = {"i": 0, "o": 0, "c": 0}
+        self._recent_recs = deque(maxlen=20)   # 概览/首页图表用，避免轮询时读日志
 
         # 来源继承：{sid: {"text": str, "source": str, "steps": int, "at": float}}
         self._pending = {}
@@ -1235,6 +1238,7 @@ class TokenStatsPlugin(BasePlugin):
     # ── 历史加载 ──
 
     def _load_history(self):
+        self._recent_recs.clear()
         self._days.clear()
         self._hours.clear()
         self._mins.clear()
@@ -1351,6 +1355,8 @@ class TokenStatsPlugin(BasePlugin):
         if magg is None:
             magg = mslots[1 if peak else 0] = {"i": 0, "o": 0, "c": 0}
         magg["i"] += i; magg["o"] += o; magg["c"] += c
+        # 最近 N 轮（图表用）：内存环形队列，轮询不再触发整份日志读取
+        self._recent_recs.append({"t": rec.get("t", ""), "i": i, "o": o, "c": c, "v": v})
 
     def _apply_session(self, rec: dict):
         now = time.time()
@@ -3296,23 +3302,29 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         return None
 
     async def _bg_fetch_json(self, url: str, path) -> str:
-        """取 JSON 源里的图片直链；任何失败都返回空串（绝不抛）。"""
+        """取 JSON 源里的图片直链；任何失败都返回空串（绝不抛）。
+
+        同样先代理后直连：代理挂了不应该让 R18 源整体不可用。
+        """
         if not _HAS_AIOHTTP:
             return ""
-        try:
-            timeout = aiohttp.ClientTimeout(total=BG_FETCH_TIMEOUT)
-            headers = {"User-Agent": BG_UA, "Accept": "application/json,*/*"}
-            proxy = _bg_proxy_url()
-            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
-                async with sess.get(url, proxy=proxy) as resp:
-                    if resp.status != 200:
-                        return ""
-                    data = await resp.json(content_type=None)
-            return self._bg_json_get(data, path) or ""
-        except Exception as e:  # noqa: BLE001
-            if self.debug_log:
-                logger.debug(f"[token_stats] 背景源 {urlparse(url).netloc} 解析失败: {e}")
-            return ""
+        headers = {"User-Agent": BG_UA, "Accept": "application/json,*/*"}
+        for proxy in self._bg_proxy_candidates():
+            try:
+                timeout = aiohttp.ClientTimeout(total=BG_FETCH_TIMEOUT)
+                async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+                    async with sess.get(url, proxy=proxy) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json(content_type=None)
+                got = self._bg_json_get(data, path) or ""
+                if got:
+                    return got
+            except Exception as e:  # noqa: BLE001
+                if self.debug_log:
+                    logger.debug(f"[token_stats] 背景源 {urlparse(url).netloc} 解析失败: {e}")
+                continue
+        return ""
 
     def _bg_chain(self, r18: bool = False, orientation: str = "any"):
         """候选源列表（含降级顺序）。
@@ -3465,30 +3477,49 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         sid = str(sid)
         return any(sid == p or sid.startswith(p) for p in self.bg_r18_sessions)
 
+    def _bg_proxy_candidates(self):
+        """代理候选：先按环境变量，失败再直连。
+
+        很多部署里 HTTPS_PROXY 是给别的服务用的（或代理已停），aiohttp 走它会全挂；
+        而浏览器/Playwright 未必走同一个代理 —— 表现为"组件能显示、侧边栏/渲染图没背景"。
+        """
+        proxy = _bg_proxy_url()
+        return [proxy, None] if proxy else [None]
+
     async def _download_bg(self, url: str):
-        """取背景图字节 → (bytes, content_type)；失败返回 (b"", "")。上限 8MB。"""
+        """取背景图字节 → (bytes, content_type)；失败返回 (b"", "")。上限 8MB。
+
+        先走环境代理、失败自动直连重试一次（代理配置坏了不至于把背景全废掉）。
+        """
         if not _HAS_AIOHTTP or not url or not str(url).startswith("http"):
             return b"", ""
-        try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            headers = {"User-Agent": BG_UA, "Accept": "image/*,*/*;q=0.8"}
-            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
-                async with sess.get(url, proxy=_bg_proxy_url()) as resp:
-                    if resp.status != 200:
-                        return b"", ""
-                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                    # 只接受位图：SVG 也能带脚本，虽然这里只用于 <img>/下载，仍不接受
-                    if ctype not in ("image/jpeg", "image/jpg", "image/png", "image/x-png",
-                                     "image/webp", "image/gif", "image/avif"):
-                        return b"", ""
-                    data = await resp.content.read(8 * 1024 * 1024 + 1)
-            if not data or len(data) > 8 * 1024 * 1024:
-                return b"", ""
-            return data, ctype
-        except Exception as e:  # noqa: BLE001
-            if self.debug_log:
-                logger.debug(f"[token_stats] 背景图下载失败 {url[:60]}: {e}")
-            return b"", ""
+        headers = {"User-Agent": BG_UA, "Accept": "image/*,*/*;q=0.8"}
+        last_err = ""
+        for proxy in self._bg_proxy_candidates():
+            try:
+                timeout = aiohttp.ClientTimeout(total=10)
+                async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+                    async with sess.get(url, proxy=proxy) as resp:
+                        if resp.status != 200:
+                            last_err = f"HTTP {resp.status}"
+                            continue
+                        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                        # 只接受位图：SVG 也能带脚本，虽然这里只用于 <img>/下载，仍不接受
+                        if ctype not in ("image/jpeg", "image/jpg", "image/png", "image/x-png",
+                                         "image/webp", "image/gif", "image/avif"):
+                            last_err = f"bad ctype {ctype}"
+                            continue
+                        data = await resp.content.read(8 * 1024 * 1024 + 1)
+                if not data or len(data) > 8 * 1024 * 1024:
+                    last_err = "empty/oversize"
+                    continue
+                return data, ctype
+            except Exception as e:  # noqa: BLE001
+                last_err = f"{type(e).__name__}: {e}"
+                continue
+        if self.debug_log and last_err:
+            logger.debug(f"[token_stats] 背景图下载失败 {url[:60]}: {last_err}")
+        return b"", ""
 
     # ── 背景库（最近 N 张，默认 20）：文件名带时间戳，路径稳定可反查 ──
     def _bg_lib_dir(self) -> Path:
@@ -3684,6 +3715,60 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         if not self.bg_enabled:
             return ""
         return await self._bg_pick(r18=self._r18_allowed_for(sid), orientation="land")
+
+    @staticmethod
+    def _mini_combo_svg(points, width=190, height=78, xlabels=None) -> str:
+        """首页卡片用迷你组合图：柱=总量，折线=命中率。points=[(v, hit|None), ...]"""
+        pts = [(max(0.0, float(v or 0)), h) for v, h in (points or [])]
+        n = len(pts)
+        if not n:
+            return ""
+        if all(v == 0 for v, _ in pts) and all(h is None for _, h in pts):
+            return ""
+        maxv = max([v for v, _ in pts] + [1.0])
+        L = R = 2.0
+        T = 6.0
+        B = 12.0 if xlabels else 4.0
+        pw, ph = width - L - R, height - T - B
+        gap = pw / n
+        bw = max(2.0, gap * 0.58)
+        bars, line, dots, texts = [], [], [], []
+        for i, (v, hit) in enumerate(pts):
+            x = L + i * gap + (gap - bw) / 2
+            bh = v / maxv * ph
+            y = T + ph - bh
+            color = "#bae6fd" if i == n - 1 else "#38bdf8"
+            bars.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                        f'rx="1.6" fill="{color}" opacity="{0.9 if v else 0.14}"></rect>')
+            cx = x + bw / 2
+            if hit is not None:
+                yy = T + ph * (1 - max(0.0, min(1.0, float(hit))))
+                line.append((cx, yy))
+                dots.append(f'<circle cx="{cx:.1f}" cy="{yy:.1f}" r="1.9" fill="#0f172a" '
+                            f'stroke="#c4b5fd" stroke-width="1.3"></circle>')
+            else:
+                line.append(None)
+            if xlabels and i in xlabels:
+                texts.append(f'<text x="{cx:.1f}" y="{height - 2}" text-anchor="middle" '
+                             f'font-size="8.5" fill="rgba(226,240,255,.5)">{xlabels[i]}</text>')
+        segs, cur = [], []
+        for pt in line:
+            if pt:
+                cur.append(pt)
+            else:
+                if len(cur) > 1:
+                    segs.append(cur)
+                cur = []
+        if len(cur) > 1:
+            segs.append(cur)
+        polys = "".join(
+            f'<polyline points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in sg)}" fill="none" '
+            'stroke="#c4b5fd" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"></polyline>'
+            for sg in segs)
+        baseline = (f'<line x1="{L}" y1="{T + ph:.1f}" x2="{width - R:.1f}" y2="{T + ph:.1f}" '
+                    'stroke="rgba(226,240,255,.14)"/>')
+        return (f'<svg viewBox="0 0 {width} {height}" style="display:block;width:100%;height:auto">'
+                + baseline + "".join(bars) + polys + "".join(dots) + "".join(texts) + '</svg>')
 
     def _render_spark_svg(self, vols) -> str:
         """迷你走势线（与 WebUI sparkHtml 一致：44x26 折线+面积）"""
@@ -4395,6 +4480,10 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             "costs": costs,
             "errors": errors,
             "balance": bal_summary,
+            # 概览页图表：最近 20 轮（按请求）+ 今日 24 小时（按时段）
+            "recent": list(self._recent_recs),
+            "hoursToday": [{"h": i, **h} for i, h in
+                           enumerate(self._hours.get(today, []) or []) if h],
         }
 
     @register.api(method="GET", path="/history", auth=True)
@@ -4965,6 +5054,19 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
         except Exception:  # noqa: BLE001
             return False
 
+    def _bg_remember_token(self, token: str, file_name: str) -> None:
+        """记住本次 /bg-random 请求的 t= 对应哪张库文件。
+
+        随机图源的 URL 会重复（同一终点每次返回不同图），只按 URL 找"最新一张"
+        可能拿到别的轮次/别的端刚下发的图；前端下载时回传 t= 才能精确到眼前这张。
+        """
+        if not token or not file_name:
+            return
+        self._bg_tokens[str(token)] = file_name
+        if len(self._bg_tokens) > 128:
+            for k in list(self._bg_tokens)[:len(self._bg_tokens) - 128]:
+                self._bg_tokens.pop(k, None)
+
     def _bg_mark_served(self, url: str) -> None:
         """记录"这张图确实由我们下发过"，供 /bg-file 校验。只留最近 64 个。"""
         if not url:
@@ -5007,6 +5109,47 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
         # 前端把"正在展示的那张图"的最终 URL 传上来（u=），只接受我们下发过的地址：
         # 既保证下载的就是眼前这张，也避免被当成任意 URL 代理（SSRF）。
         want = str(q.get("u", "") or "").strip()
+        # f=库文件名 / t=下发时的时间戳令牌：两种都是"精确到这一张"，优先于按 URL 找最新
+        want_file = str(q.get("f", "") or "").strip()
+        if want_file:
+            names = {str(e.get("file") or "") for e in self._bg_index}
+            if want_file not in names:
+                return Response(status_code=400, headers={"Cache-Control": "no-store"})
+            fp0 = self._bg_lib_dir() / want_file
+            if fp0.exists():
+                try:
+                    raw0 = fp0.read_bytes()
+                    if raw0:
+                        ext0 = fp0.suffix or ".jpg"
+                        ctype0 = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+                                  "gif": "image/gif"}.get(ext0.lstrip(".").lower(), "image/jpeg")
+                        return Response(
+                            content=raw0, media_type=ctype0,
+                            headers={"Content-Disposition":
+                                     f'attachment; filename="kira-bg-{int(time.time())}{ext0}"',
+                                     "Cache-Control": "no-store"},
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+        tok = str(q.get("t", "") or "").strip()
+        tok_file = self._bg_tokens.get(tok) if tok else ""
+        if tok_file:
+            fpt = self._bg_lib_dir() / tok_file
+            if fpt.exists():
+                try:
+                    rawt = fpt.read_bytes()
+                    if rawt:
+                        extt = fpt.suffix or ".jpg"
+                        ctypet = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+                                  "gif": "image/gif"}.get(extt.lstrip(".").lower(), "image/jpeg")
+                        return Response(
+                            content=rawt, media_type=ctypet,
+                            headers={"Content-Disposition":
+                                     f'attachment; filename="kira-bg-{int(time.time())}{extt}"',
+                                     "Cache-Control": "no-store"},
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
         url = ""
         if want:
             if not self._bg_is_served(want):
@@ -5039,7 +5182,10 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 pass
         data, ctype = await self._download_bg(url)
         if not data:
-            return Response(status_code=502, headers={"Cache-Control": "no-store"})
+            # 服务端抓不到（例如代理/出网受限）：退回浏览器直连图源，
+            # 至少还能打开/右键保存，不直接给 502
+            return RedirectResponse(url, status_code=302,
+                                    headers={"Cache-Control": "no-store"})
         if self._save_bg_data(data, ctype, url):
             self._bg_file_for = url
         ext = {"image/jpeg": ".jpg", "image/png": ".png",
@@ -5107,6 +5253,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             saved = self._save_bg_data(data, ctype, url)
             self._bg_last_served = url
             self._bg_file_for = url if saved else ""
+            if saved:
+                self._bg_remember_token(str(q.get("t", "") or ""), saved.name)
             return Response(
                 content=data, media_type=ctype,
                 headers={"Cache-Control": "no-store, max-age=0",
@@ -5959,63 +6107,64 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             except Exception:  # noqa: BLE001
                 channel, model_name = "", ""
 
-            # ── 7 天双序列图：柱 = 每日 tokens，折线 = 缓存命中率 ──
-            rows = []
+            # ── 请求级 / 时段级双序列图：柱 = 总量，折线 = 缓存命中率 ──
+            recent = list(self._recent_recs)[-12:]
+            rpts = []
+            for r in recent:
+                ri = int(r.get("i", 0) or 0)
+                rc = int(r.get("c", 0) or 0)
+                rv = int(r.get("v", 0) or 0)
+                rpts.append((rv, (rc / ri) if ri else None))
+            rlabels = {}
+            if recent:
+                rlabels[0] = str(recent[0].get("t", ""))[11:16]
+                rlabels[len(recent) - 1] = str(recent[-1].get("t", ""))[11:16]
+            hpts = []
+            today_h = self._hours.get(today) or []
+            for h in range(24):
+                cell = today_h[h] if h < len(today_h) else None
+                if cell:
+                    hi = int(cell.get("i", 0) or 0)
+                    hc = int(cell.get("c", 0) or 0)
+                    hpts.append((int(cell.get("v", 0) or 0), (hc / hi) if hi else None))
+                else:
+                    hpts.append((0, None))
+            hlabels = {0: "0", 6: "6", 12: "12", 18: "18", 23: "23"}
+
+            def _chart_box(title, pts, xlabels, width=190, height=78, full=False):
+                svg = self._mini_combo_svg(pts, width=width, height=height, xlabels=xlabels)
+                if not svg:
+                    return ""
+                style = ('flex:1 1 100%;max-width:100%;margin-top:2px' if full
+                         else 'min-width:140px;max-width:230px;flex:1 1 150px')
+                return (
+                    '<div style="' + style + '">'
+                    '<div style="font-size:10.5px;color:rgba(226,240,255,.55);margin-bottom:2px">'
+                    + title + '</div>' + svg +
+                    '<div style="font-size:9.5px;color:rgba(226,240,255,.4);margin-top:1px">'
+                    '柱=总量 · 线=命中率</div></div>'
+                )
+
+            # 近 7 天（按天）：保留按天维度，但不再占用主视线
+            dpts, dlabels = [], {}
             for i in range(6, -1, -1):
-                d = now - timedelta(days=i)
-                k = d.strftime("%Y-%m-%d")
-                ds = self._days.get(k) or {}
-                dv = int(ds.get("v", 0) or 0)
+                dd = now - timedelta(days=i)
+                ds = self._days.get(dd.strftime("%Y-%m-%d")) or {}
                 di = int(ds.get("i", 0) or 0)
                 dc = int(ds.get("c", 0) or 0)
-                rows.append({"label": d.strftime("%m-%d"), "v": dv,
-                             "hit": (dc / di) if di else None})
-            mx = max([r["v"] for r in rows] + [1])
-            slot, base_y, plot_h = 46, 66, 52
-            bars_svg, line_pts, dots_svg, labels = [], [], [], []
-            for i, r in enumerate(rows):
-                cx = i * slot + slot // 2
-                bh = max(4, int(r["v"] / mx * plot_h))
-                if i == len(rows) - 1:
-                    color = "#bae6fd"          # 今天：更亮一档
-                else:
-                    color = "#7dd3fc" if r["v"] else "rgba(226,240,255,.20)"
-                bars_svg.append(
-                    f'<rect x="{cx - 11}" y="{base_y - bh}" width="22" height="{bh}" '
-                    f'rx="4" fill="{color}"></rect>'
-                )
-                if r["hit"] is not None:
-                    py = base_y - int(max(0.0, min(1.0, r["hit"])) * plot_h)
-                    line_pts.append(f"{cx},{py}")
-                    dots_svg.append(
-                        f'<circle cx="{cx}" cy="{py}" r="2.2" fill="#0f172a" '
-                        f'stroke="#c4b5fd" stroke-width="1.6"></circle>'
-                    )
-                labels.append(
-                    f'<text x="{cx}" y="86" text-anchor="middle" font-size="9" '
-                    f'fill="rgba(226,240,255,.55)">{r["label"]}</text>'
-                )
-            line_svg = (
-                f'<polyline points="{" ".join(line_pts)}" fill="none" stroke="#c4b5fd" '
-                'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></polyline>'
-                if len(line_pts) >= 2 else ""
-            )
-            svg_w = slot * 7
-            chart = (
-                f'<svg width="{svg_w}" height="92" viewBox="0 0 {svg_w} 92" '
-                'style="display:block;overflow:visible">'
-                + "".join(bars_svg) + line_svg + "".join(dots_svg) + "".join(labels)
-                + '</svg>'
-            )
-            legend = (
-                '<div style="display:flex;gap:14px;font-size:10.5px;'
-                'color:rgba(226,240,255,.62);margin-top:2px">'
-                '<span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;'
-                'background:#7dd3fc;margin-right:4px"></i>每日 tokens</span>'
-                '<span><i style="display:inline-block;width:11px;height:2px;background:#c4b5fd;'
-                'margin-right:4px;vertical-align:2px"></i>缓存命中率</span>'
-                '</div>'
-            )
+                dpts.append((int(ds.get("v", 0) or 0), (dc / di) if di else None))
+                if i == 6:
+                    dlabels[0] = dd.strftime("%m-%d")
+                if i == 0:
+                    dlabels[6] = dd.strftime("%m-%d")
+
+            # 顺序：近 7 天 → 最近 12 轮（上方两张小图），今日按小时（下方整行，展得开）
+            charts_html = (_chart_box("近 7 天", dpts, dlabels)
+                           + _chart_box("最近 12 轮", rpts, rlabels)
+                           + _chart_box("今日按小时", hpts, hlabels, width=420, height=58, full=True))
+            if not charts_html:
+                charts_html = ('<div style="font-size:11px;color:rgba(226,240,255,.45)">'
+                               '还没有请求数据</div>')
 
             def kpi(label, value, color="#e6f6ff", extra="", first=False, small=False):
                 border = "" if first else "border-left:1px solid rgba(226,240,255,.14);"
@@ -6076,9 +6225,10 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 f'{meta}</div>'
                 '</div>'
 
-                # ② 7 天双序列图
-                '<div style="margin-left:2px">' + chart + legend + '</div>'
-                '<span style="flex:1;min-width:12px"></span>'
+                # ② 请求级 / 时段级双图
+                + ('<div style="display:flex;gap:18px;flex:1 1 360px;min-width:0;'
+                   'align-items:flex-end;flex-wrap:wrap">' + charts_html + '</div>')
+                + '<span style="flex:1;min-width:12px"></span>'
 
                 # ③ 右侧 KPI 竖排
                 '<div style="display:flex;align-items:center;flex-wrap:wrap;row-gap:8px;'
@@ -6138,6 +6288,8 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 body{background:var(--bg);color:var(--fg);font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;padding:20px;font-size:14px;background-size:cover;background-position:center;background-attachment:fixed}
 body.bg-on #app{background:rgba(15,23,42,.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:16px;padding:20px;border:1px solid rgba(51,65,85,.5);box-shadow:0 8px 32px rgba(0,0,0,.35)}
 body::before{content:'';position:fixed;inset:0;background-image:var(--userbg,none);background-size:cover;background-position:center;opacity:0;transition:opacity .4s ease;pointer-events:none;z-index:0}
+#bgImg{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;pointer-events:none;opacity:0;transition:opacity .4s ease;filter:brightness(.78) saturate(.95)}
+body.hasbg #bgImg{opacity:1}
 body.hasbg::before{opacity:1;box-shadow:inset 0 0 0 9999px rgba(11,18,32,.45)}
 #app{position:relative;z-index:1}
 @media (prefers-reduced-motion: reduce){body::before{transition:none!important}}
@@ -6225,6 +6377,8 @@ tr.cur td{background:rgba(52,211,153,.07)}
 .trend .tip.flip{left:auto;right:0;transform:none}
 .legend{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--dim)}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+.chartBox{width:100%;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:110px}.chartBox svg{width:100%;height:auto;display:block}
+.chartBox .empty{padding:22px 0;text-align:center;color:var(--dim);font-size:12px}
 </style>
 </head>
 <body>
@@ -6242,6 +6396,7 @@ tr.cur td{background:rgba(52,211,153,.07)}
 <button id="r18Btn" title="R18 图源：关（点击开启）"><svg class="ico"><use href="#i-18"/></svg></button>
 <button id="skinBtn" title="随机背景：开（点击关闭）"><svg class="ico ico-on"><use href="#i-spark"/></svg><svg class="ico ico-off"><use href="#i-spark"/><use href="#i-slash"/></svg></button>
 <button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除"><svg class="ico"><use href="#i-image"/></svg></button>
+<img id="bgImg" alt="">
 <div id="app">
 <h1><span class="dot" id="dot"></span>Token 用量统计</h1>
 <div class="sub" id="sub">加载中…</div>
@@ -6260,9 +6415,13 @@ tr.cur td{background:rgba(52,211,153,.07)}
 <div class="panel on" id="p-ov">
   <div class="snapshot" id="snap"></div>
   <div class="cards" id="cards"><div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
+  <div class="grid2" id="ovCharts">
+    <div class="box"><h3>最近 20 轮 <span class="note" style="float:right">柱=总量 · 线=缓存命中率</span></h3><div id="chartRecent" class="chartBox"></div></div>
+    <div class="box"><h3>今日按小时 <span class="note" style="float:right">柱=总量 · 线=缓存命中率</span></h3><div id="chartHours" class="chartBox"></div></div>
+  </div>
   <div class="grid2">
     <div class="box" id="histBox"><h3>按天历史</h3><div id="hist"></div></div>
-    <div class="box" id="hourBox"><h3>今日按小时 <span class="note" style="float:right">点击小时柱下钻最近记录</span></h3><div id="hours"></div></div>
+    <div class="box" id="hourBox"><h3>今日按小时明细 <span class="note" style="float:right">点击小时柱下钻最近记录</span></h3><div id="hours"></div></div>
   </div>
 </div>
 
@@ -6510,6 +6669,62 @@ async function loadOv(){
     const ua = $('#updAt'); if(ua) ua.textContent = '更新失败';
   }
 }
+// 概览双图：柱=总量，折线=缓存命中率（按请求 / 按时段）
+function drawCombo(el, pts, opt){
+  if(!el) return;
+  opt = opt || {};
+  const n = pts.length;
+  if(!n){ el.innerHTML = '<div class="empty">暂无数据</div>'; return; }
+  const W=600, H=170, L=40, R=30, T=12, B=26;
+  const pw=W-L-R, ph=H-T-B;
+  const maxV = Math.max(1, ...pts.map(p=>p.v||0));
+  const gap = pw/n, bw = Math.max(2, gap*0.62);
+  const bars=[], line=[], dots=[], labels=[];
+  pts.forEach((p,i)=>{
+    const x = L + i*gap + (gap-bw)/2;
+    const h = (p.v||0)/maxV*ph;
+    const y = T + ph - h;
+    const last = i===n-1;
+    bars.push('<rect x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2.5" fill="'+(last?'#bae6fd':'#38bdf8')+'" opacity="'+(p.v?0.9:0.16)+'"><title>'+esc(p.tip||'')+'</title></rect>');
+    const cx = x + bw/2;
+    if(p.hit!=null){
+      const yy = T + ph*(1-Math.max(0,Math.min(1,p.hit)));
+      line.push([cx,yy]);
+      dots.push('<circle cx="'+cx.toFixed(1)+'" cy="'+yy.toFixed(1)+'" r="2.2" fill="#0f172a" stroke="#c4b5fd" stroke-width="1.5"><title>'+esc(p.tip||'')+'</title></circle>');
+    } else line.push(null);
+    const lb = opt.xLabel ? opt.xLabel(i,n,p) : '';
+    if(lb) labels.push('<text x="'+cx.toFixed(1)+'" y="'+(H-8)+'" text-anchor="middle" font-size="9" fill="rgba(148,163,184,.8)">'+esc(lb)+'</text>');
+  });
+  const segs=[]; let cur=[];
+  for(const pt of line){ if(pt) cur.push(pt); else { if(cur.length>1) segs.push(cur); cur=[]; } }
+  if(cur.length>1) segs.push(cur);
+  const lines = segs.map(sg=>'<polyline points="'+sg.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)).join(' ')+'" fill="none" stroke="#c4b5fd" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>').join('');
+  let grid='';
+  [0,0.5,1].forEach(f=>{
+    const y = T + ph*(1-f);
+    grid += '<line x1="'+L+'" y1="'+y+'" x2="'+(W-R)+'" y2="'+y+'" stroke="rgba(148,163,184,.16)" stroke-dasharray="3 4"/>';
+    grid += '<text x="'+(W-R+4)+'" y="'+(y+3)+'" font-size="9" fill="rgba(148,163,184,.7)">'+(f*100)+'%</text>';
+  });
+  el.innerHTML = '<svg viewBox="0 0 '+W+' '+H+'">'+grid+bars.join('')+lines+dots.join('')+labels.join('')+'</svg>';
+}
+function drawOvCharts(d){
+  const recent = (d.recent||[]).slice(-20);
+  drawCombo($('#chartRecent'), recent.map(r=>({
+    v: r.v||0,
+    hit: (r.i>0 ? (r.c||0)/r.i : null),
+    tip: (r.t||'')+' · 总量 '+fmt(r.v||0)+' · 输入 '+fmt(r.i||0)+' · 输出 '+fmt(r.o||0)+' · 缓存 '+fmt(r.c||0),
+    label: (r.t||'').slice(11,16)
+  })), {xLabel:(i,n,p)=> (i % Math.max(1,Math.ceil(n/6)) === 0 ? p.label : '')});
+  const hs = d.hoursToday||[];
+  const by = {}; hs.forEach(x=>{ by[x.h] = x; });
+  const arr = [];
+  for(let h=0; h<24; h++){
+    const x = by[h]||{};
+    arr.push({v:x.v||0, hit:(x.i>0?(x.c||0)/x.i:null),
+      tip: h+':00 · 总量 '+fmt(x.v||0)+' · 输入 '+fmt(x.i||0)+' · 缓存 '+fmt(x.c||0)+' · 命中 '+(x.i?((x.c||0)/x.i*100).toFixed(1)+'%':'—')});
+  }
+  drawCombo($('#chartHours'), arr, {xLabel:(i)=> (i%3===0 || i===23) ? String(i) : ''});
+}
 async function _loadOvInner(){
   const d = await jget('/stats');
   $('#dot').style.boxShadow = '';
@@ -6557,6 +6772,7 @@ async function _loadOvInner(){
     cards.push({k:'errTool', cls:'errbox', html:'<div class="k">工具结果失败</div><div class="d">'+tt+'</div>'});
   }
   renderCards(cards);
+  drawOvCharts(d);
   loadHist(hist); loadHours();
 }
 // M1：cards 按 data-k 增量更新——内容签名未变不动 DOM，避免轮询全量 innerHTML 重建
@@ -7165,8 +7381,14 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
   const r18On = ()=> bgCfg.r18_allowed && localStorage.getItem(R18_KEY) === '1';
   // 经 body::before 叠层绘制（400ms 淡入过渡）
   const paintBg = url => {
-    curBgUrl = (url && !String(url).startsWith('data:')) ? String(url) : '';
-    document.body.style.setProperty('--userbg', url ? 'url("'+url+'")' : 'none');
+    curBgUrl = url ? String(url) : '';
+    const el = $('#bgImg');
+    if(el){
+      // 直接用 <img> 承载背景：不经过 CSS url(blob:)，不会被 iframe 的 CSP 拦掉
+      if(url && el.src !== url) el.setAttribute('src', url);
+      if(!url) el.removeAttribute('src');
+    }
+    document.body.style.setProperty('--userbg', 'none');
     document.body.classList.toggle('hasbg', !!url);
   };
   const setSkinIcon = on => {
@@ -7180,26 +7402,22 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     b.classList.toggle('on', r18On());
     b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
   };
-  // 在线图：/bg-random 现在由服务端代理下发（返回图片字节）。这里用 fetch→blob→objectURL
-  // 上色，保证**屏幕上显示的字节 = 服务端刚落盘的那份**，下载下来不会是另一张。
-  // 失败就换下一个源（n 递增），4 次仍失败 → 纯色。
-  let curBgObj = '';
-  const loadOnline = async ()=>{
+  // 在线图：/bg-random 默认服务端代理下发（返回图片字节），<img> 直接加载。
+  // 不用 fetch→blob：部分 WebUI 的 iframe CSP 不允许 blob:，会导致"组件能显示、
+  // 侧边栏页面却没有背景"。图加载失败就换源（n 递增），4 次仍失败 → 纯色。
+  const loadOnline = ()=>{
     if(!bgCfg.enabled){ paintBg(''); setSkinIcon(false); return; }
+    const el = $('#bgImg');
+    if(!el) return;
     const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
-    try{
-      const r = await fetch(API + '/bg-random?t=' + Date.now() + '&n=' + bgTry + '&o=' + o
-                            + (r18On() ? '&r18=1' : ''), {cache:'no-store'});
-      if(!r.ok) throw new Error('http '+r.status);
-      const blob = await r.blob();
-      if(!blob.size || !/^image\//.test(blob.type)) throw new Error('not an image');
-      if(curBgObj) URL.revokeObjectURL(curBgObj);
-      curBgObj = URL.createObjectURL(blob);
-      bgTry = 0; paintBg(curBgObj); setSkinIcon(true);
-    }catch(e){
+    el.onload = ()=>{ bgTry = 0; paintBg(el.src || el.getAttribute('src') || ''); setSkinIcon(true); };
+    el.onerror = ()=>{
       if(bgTry < 4){ bgTry++; loadOnline(); return; }
       bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
-    }
+    };
+    const q = '/bg-random?t=' + Date.now() + '&n=' + bgTry + '&o=' + o + (r18On() ? '&r18=1' : '');
+    // 同一 URL 重新赋值不会触发请求；这里靠 t= 每次都不同
+    el.setAttribute('src', API + q);
   };
   const rotate = (fn, sec)=>{
     if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
@@ -7319,12 +7537,18 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
   const dlBtn = $('#dlBtn');
   if(dlBtn) dlBtn.onclick = async ()=>{
     try{
-      const cur = getComputedStyle(document.body).getPropertyValue('--userbg').trim();
-      const m = cur.match(/^url\(["']?(.*?)["']?\)$/);
-      const src = m ? m[1] : '';
+      const src = curBgUrl || '';
       const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
-      // 自定义(data:) 或 blob: 直接取这份；在线背景走 /bg-file（返回当前库里的那张）
-      const target = src || (API + '/bg-file?o=' + o + (r18On() ? '&r18=1' : ''));
+      // 在线背景：把当前 img 的 t= 传给服务端，精确取"这一张"（同一图源 URL 会返回不同图）
+      let tok = '';
+      try{
+        const uu = new URL(src, location.href);
+        if(uu.pathname.indexOf('/bg-random') >= 0) tok = uu.searchParams.get('t') || '';
+      }catch(e){}
+      // 自定义(data:) 或 blob: 直接取这份
+      const target = (src.startsWith('data:') || src.startsWith('blob:'))
+        ? src : (API + '/bg-file?o=' + o + (r18On() ? '&r18=1' : '')
+                 + (tok ? '&t=' + encodeURIComponent(tok) : '') + '&_=' + Date.now());
       // 先弹"另存为"（必须在用户手势内），再取字节写入；不支持则退回浏览器下载
       let handle = null;
       if(window.showSaveFilePicker){
