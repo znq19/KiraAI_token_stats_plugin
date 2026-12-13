@@ -1,2 +1,11 @@
 __pycache__/
 *.pyc
+
+# 运行时数据（日志/缓存/渲染图/背景图），绝不入库
+data/
+output/
+*.jsonl
+*.tmp
+bg_last.*
+bg_custom.jpg
+pricing_migrated_v16.json

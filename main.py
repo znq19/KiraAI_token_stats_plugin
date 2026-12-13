@@ -32,6 +32,7 @@ import base64
 import html
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -45,6 +46,7 @@ except Exception:  # pragma: no cover
     msvcrt = None
 
 from fastapi import Request
+from fastapi.responses import RedirectResponse, Response
 
 from core.plugin import BasePlugin, logger, on, Priority, register, PluginPage, PageMenu
 from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent
@@ -74,10 +76,161 @@ except Exception:  # pragma: no cover
 # 常量
 # ────────────────────────────────────────────────────────────
 
+PLUGIN_ID = "KiraAI_token_stats_plugin"
+
+# v1.6.0 之前内置的两条 DeepSeek 默认价（已不准确，改为从 models.dev 同步）。
+# 只在"用户完全没动过"时一次性删除；动过的保留。
+LEGACY_DEFAULT_RULES = [
+    {"name": "DeepSeek V4-Flash（官方价）", "model_match": "flash", "currency": "CNY",
+     "peak_enabled": True, "hit_peak": 0.1, "hit_off": 0.05, "miss_peak": 3.0,
+     "miss_off": 1.5, "out_peak": 9.0, "out_off": 4.5},
+    {"name": "DeepSeek V4-Pro（官方价）", "model_match": "pro", "currency": "CNY",
+     "peak_enabled": True, "hit_peak": 0.3, "hit_off": 0.15, "miss_peak": 9.0,
+     "miss_off": 4.5, "out_peak": 27.0, "out_off": 13.5},
+]
+
+
 RANGES = ("session", "today", "d7", "d30", "total")
 RANGE_LABELS = {"session": "本次", "today": "今天", "d7": "近7天", "d30": "近30天", "total": "累计"}
 
 ERROR_TAG_RE = re.compile(r"出错[：:]")
+
+# ── 在线随机背景图源 ──────────────────────────────────────────
+# 图片直出源：302/200 直接给图，浏览器 <img> 可加载（无需服务端中转）。
+# 顺序即「自动」模式的优先级，按实测延迟从快到慢。
+# 每个源给出「横屏 / 竖屏 / 任意」三种地址；缺哪个就回落到 any。
+# 竖屏优先给手机与挂件用，横屏给看板宽屏与渲染图用 —— 避免 cover 裁掉主体。
+BG_IMAGE_SOURCES = (
+    ("alcy", "樱道 t.alcy.cc", {
+        "land": "https://t.alcy.cc/pc",
+        "portrait": "https://t.alcy.cc/mp",
+        "any": "https://t.alcy.cc/acg",
+    }),
+    ("r10086", "樱道图库", {
+        "land": "https://api.r10086.com/%E6%A8%B1%E9%81%93%E9%9A%8F%E6%9C%BA%E5%9B%BE%E7%89%87api%E6%8E%A5%E5%8F%A3.php?%E5%9B%BE%E7%89%87%E7%B3%BB%E5%88%97=%E5%8A%A8%E6%BC%AB%E7%BB%BC%E5%90%881",
+        "portrait": "https://api.r10086.com/%E6%A8%B1%E9%81%93%E9%9A%8F%E6%9C%BA%E5%9B%BE%E7%89%87api%E6%8E%A5%E5%8F%A3.php?%E5%9B%BE%E7%89%87%E7%B3%BB%E5%88%97=%E5%8E%9F%E7%A5%9E%E7%AB%96%E5%B1%8F%E7%B3%BB%E5%88%971",
+    }),
+    ("loliapi", "loliapi", {
+        "land": "https://www.loliapi.com/acg/pc/",
+        "portrait": "https://www.loliapi.com/acg/pe/",
+        "any": "https://www.loliapi.com/acg/",
+    }),
+    ("picre", "pic.re", {"any": "https://pic.re/image"}),
+)
+BG_ORIENTATIONS = ("any", "land", "portrait")
+
+
+def _bg_src_url(entry, orientation: str = "any") -> str:
+    """按方向取图源地址：没有该方向就用 any。"""
+    urls = entry[2]
+    if not isinstance(urls, dict):
+        return str(urls)
+    o = orientation if orientation in BG_ORIENTATIONS else "any"
+    return urls.get(o) or urls.get("any") or next(iter(urls.values()))
+# JSON 源：服务端解析一层拿到图片直链（R18 / 备用）
+BG_JSON_SOURCES = (
+    ("lolicon", "lolicon.app", "https://api.lolicon.app/setu/v2?r18=1&num=1&size=regular&excludeAI=true",
+     ("data", 0, "urls", "regular")),
+    ("purrbot", "purrbot", "https://api.purrbot.site/v2/img/nsfw/neko/img", ("link",)),
+    ("nekos", "nekos.life", "https://nekos.life/api/v2/img/lewd", ("url",)),
+)
+BG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# 同名模型在多个 provider 出现时的取舍顺序（决定"这个模型按哪家的价"）：
+# 先看用户配置的 pricing_sync_providers 顺序，没配就用这份「一手渠道优先」名单，
+# 其余按 provider id 字母序。**只保留一条规则**，同名模型不会重复计费。
+PROVIDER_PRIORITY = (
+    "openai", "anthropic", "google", "deepseek", "moonshotai", "zhipuai",
+    "alibaba", "xai", "meta", "mistral", "cohere", "azure", "amazon-bedrock",
+)
+
+def _catalog_from_providers(providers: dict, prefer: list | None = None) -> dict:
+    """把 models.dev 的 provider 目录压平成 {model_id: price}。
+
+    **同名模型只留一条**（同一个模型在 5 家都有报价时不会生成 5 条规则、也不会重复计费）。
+    选谁家的价，按这个顺序判断：
+      1) 用户配置的 `pricing_sync_providers` 顺序（写了就用它排）；
+      2) **厂牌匹配**：模型名自带厂牌时优先原作者（gemini→google、claude→anthropic、
+         gpt→openai、kimi→moonshotai、glm→zhipuai、qwen→alibaba…），避免被二手渠道价顶掉；
+      3) `PROVIDER_PRIORITY` 的一手渠道顺序；
+      4) provider id 字母序（保证结果稳定、可复现）。
+    """
+    prefer = [str(x).lower() for x in (prefer or [])]
+    brand_of = {
+        "google": ("gemini", "gemma", "imagen"),
+        "openai": ("gpt", "o1", "o3", "o4", "dall-e", "whisper"),
+        "anthropic": ("claude",),
+        "deepseek": ("deepseek",),
+        "moonshotai": ("kimi", "moonshot"),
+        "zhipuai": ("glm", "chatglm", "codegeex"),
+        "alibaba": ("qwen", "tongyi"),
+        "xai": ("grok",),
+        "meta": ("llama",),
+        "mistral": ("mistral", "mixtral", "codestral"),
+    }
+
+    def _rank(pid_key: str, mid: str, has_cache: bool = False):
+        name = str(pid_key).lower()
+        flat = str(mid).lower()
+        # 把 "openai.gpt-oss-20b" / "qwen/qwen3-max" 这类前缀拆成 token 再比，
+        # 否则带厂牌前缀的模型会被二手渠道抢走归价。
+        tokens = [t for t in re.split(r"[^a-z0-9]+", flat) if t]
+        branded = any(
+            flat.startswith(tag) or f"/{tag}" in flat
+            or any(t == tag or t.startswith(tag) for t in tokens)
+            for tag in brand_of.get(name, ())
+        )
+        # 用户显式列出的 provider 优先级最高（写了就是"用它的价"），
+        # 没列出/没配置时才看厂牌匹配，再退到一手渠道顺序。
+        pref_idx = prefer.index(name) if name in prefer else (len(prefer) if prefer else 0)
+        pri_idx = PROVIDER_PRIORITY.index(name) if name in PROVIDER_PRIORITY else len(PROVIDER_PRIORITY)
+        # 排在同级时，优先保留"带缓存报价"的那家（信息更完整）
+        return (pref_idx, 0 if branded else 1, 0 if has_cache else 1, pri_idx, name)
+
+    best: dict[str, tuple] = {}
+    for pid in (providers or {}):
+        pdata = providers.get(pid) or {}
+        for mid, m in (pdata.get("models") or {}).items():
+            cost = (m or {}).get("cost") or {}
+            try:
+                inp = float(cost.get("input") or 0)
+                out = float(cost.get("output") or 0)
+            except (TypeError, ValueError):
+                continue
+            if inp <= 0 and out <= 0:
+                continue
+            cache = cost.get("cache_read")
+            try:
+                cache = float(cache) if cache is not None else 0.0
+            except (TypeError, ValueError):
+                cache = 0.0
+            key = _rank(pid, mid, has_cache=cache > 0)
+            if mid in best and best[mid][0] <= key:
+                continue
+            best[mid] = (key, {
+                "id": mid,
+                "name": m.get("name") or mid,
+                "provider": pid,
+                "input": inp,
+                "output": out,
+                "cache_read": cache,
+            })
+    return {mid: item for mid, (_k, item) in best.items()}
+
+
+BG_POOL_TTL = 300.0      # 解析结果缓存（秒）
+BG_POOL_MAX = 6          # 每个 key 最多缓存几个直链
+BG_FETCH_TIMEOUT = 6.0   # 单个 JSON 源超时（秒）
+
+
+def _bg_proxy_url() -> str | None:
+    """系统代理（容器/云主机上常靠环境变量注入）。没有就直连。"""
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                "HTTP_PROXY", "http_proxy"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val
+    return None
 
 # ── 后台日志（log.log）ERROR 行扫描 ──
 # 捕捉 KiraAI 控制台/日志文件里的真实错误，重点：LLM 输出错误 XML 格式导致解析失败
@@ -135,27 +288,11 @@ AI_OUTPUT_LIMIT = 4000
 EST_TYPES = ("preset", "daily", "rolling")
 POINT_TYPES = ("daily", "rolling")
 
-# 内置默认价格规则（DeepSeek 官方价，2026-08 抓取；可在配置页修改）
-DEFAULT_RULES = [
-    {
-        "name": "DeepSeek V4-Flash（官方价）",
-        "model_match": "flash",
-        "currency": "CNY",
-        "peak_enabled": True,
-        "hit_peak": 0.10, "hit_off": 0.05,
-        "miss_peak": 3.0, "miss_off": 1.5,
-        "out_peak": 9.0, "out_off": 4.5,
-    },
-    {
-        "name": "DeepSeek V4-Pro（官方价）",
-        "model_match": "pro",
-        "currency": "CNY",
-        "peak_enabled": True,
-        "hit_peak": 0.30, "hit_off": 0.15,
-        "miss_peak": 9.0, "miss_off": 4.5,
-        "out_peak": 27.0, "out_off": 13.5,
-    },
-]
+# 默认价格规则：**故意留空**。
+# 旧版内置的两条 DeepSeek 价（2026-08 手抄）已不准确，v1.6.0 起改为
+# 从 models.dev 同步（见「价格目录同步」配置）；老用户由 _migrate_legacy_pricing_rules
+# 一次性清理（只删原封不动的）。空表示"未配置 ⇒ 费用显示 —"。
+DEFAULT_RULES: list = []
 
 # 余额 auto 模式：官方端点分流域名关键字
 _DS_HOSTS = ("deepseek",)
@@ -270,7 +407,10 @@ def _parse_hhmm(s, default_h=0, default_m=0):
     """解析 HH:mm → (时, 分)；失败返回默认"""
     try:
         h, m = str(s or "").strip().split(":")
-        return int(h), int(m)
+        h, m = int(h), int(m)
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            return default_h, default_m
+        return h, m
     except Exception:
         return default_h, default_m
 
@@ -283,9 +423,13 @@ _PEAK_PROFILES = [
 ]
 
 
-def _is_peak_in(t: datetime, windows) -> bool:
-    """按窗口列表判断是否峰时（分钟级精度）；周末恒谷"""
-    if t.weekday() >= 5:
+def _is_peak_in(t: datetime, windows, weekend_peak: bool = False) -> bool:
+    """按窗口列表判断是否峰时（分钟级精度）。
+
+    默认周末恒谷（多数厂商如此）；某个渠道周末也算峰时就在峰谷方案里勾上
+    「周末也按峰段」，该方案会带 weekend_peak=True。
+    """
+    if t.weekday() >= 5 and not weekend_peak:
         return False
     tm = t.hour * 60 + t.minute
     for ws, we in windows or []:
@@ -296,19 +440,38 @@ def _is_peak_in(t: datetime, windows) -> bool:
     return False
 
 
-def _windows_for_rule(r: dict):
-    """规则引用的峰谷方案窗口；未指定/找不到 → 默认方案"""
+def _profile_for_rule(r: dict) -> dict:
+    """规则引用的峰谷方案（含 weekend_peak）；找不到就用默认方案。"""
     ref = (r or {}).get("peak_profile") or ""
     if ref:
         for p in _PEAK_PROFILES:
             if p.get("name") == ref:
-                return p.get("windows") or []
-    return _PEAK_PROFILES[0]["windows"] if _PEAK_PROFILES else []
+                return p
+    return _PEAK_PROFILES[0] if _PEAK_PROFILES else {}
+
+
+def _windows_for_rule(r: dict):
+    """规则引用的峰谷方案窗口；未指定/找不到 → 默认方案"""
+    return _profile_for_rule(r).get("windows") or []
+
+
+def _rule_is_peak(rule, t: datetime) -> bool:
+    """某条记录在该规则下是否算峰时（含方案的 weekend_peak 标记）。
+
+    分桶（历史聚合）与实时计算都必须走这里，否则"周末算峰段"的方案会让
+    两条路径分出不同的桶 / 算出不同的钱。
+    """
+    prof = _profile_for_rule(rule) if rule else (
+        _PEAK_PROFILES[0] if _PEAK_PROFILES else {})
+    if rule is not None and not bool(rule.get("peak_enabled", True)):
+        return False
+    return _is_peak_in(t, prof.get("windows") or [], bool(prof.get("weekend_peak")))
 
 
 def _is_peak(t: datetime) -> bool:
-    """默认方案判断（兼容旧调用）"""
-    return _is_peak_in(t, _PEAK_PROFILES[0]["windows"] if _PEAK_PROFILES else [])
+    """默认方案判断（兼容旧调用；含方案的周末标记）"""
+    prof = _PEAK_PROFILES[0] if _PEAK_PROFILES else {}
+    return _is_peak_in(t, prof.get("windows") or [], bool(prof.get("weekend_peak")))
 
 
 def _url_loose_match(candidate: str, pattern: str) -> bool:
@@ -322,10 +485,48 @@ def _url_loose_match(candidate: str, pattern: str) -> bool:
 _EXACT_MATCH = False
 
 
+_NORM_CACHE: dict[str, str] = {}
+
+
+def _norm_model(name: str) -> str:
+    """模型名归一化：小写 + 去掉所有非字母数字。
+
+    让 "Gemini3.8flash" / "gemini 3.8 flash" / "google/gemini-3.8-flash"
+    都能和规则里的 "gemini-3.8-flash" 对上 —— 各家上报的模型名分隔符五花八门。
+    """
+    raw = str(name or "")
+    hit = _NORM_CACHE.get(raw)
+    if hit is not None:
+        return hit
+    val = re.sub(r"[^a-z0-9]+", "", raw.lower())
+    if len(_NORM_CACHE) < 4096:
+        _NORM_CACHE[raw] = val
+    return val
+
+
+_MATCH_MEMO = {"rules": None, "map": {}, "exact": None}
+_MATCH_MEMO_MAX = 8192
+
 def _match_rule(rules: list, channel: str, model: str, url: str):
-    """URL > 模型 > 渠道名 加权匹配：4/2/1 分，取最高分。
+    """URL / 渠道 / 模型 加权匹配：4 / 3 / 2 分，取最高分（可叠加）。
+
+    顺序刻意是 **URL > 渠道 > 模型**：
+      · URL 最具体（某个中转站/端点专属价）；
+      · 渠道次之（同一渠道常是积分制、折扣价或包月，必须压过通用模型价）；
+      · 模型最泛（从 models.dev 同步来的就是这一档，用来"补空缺"）。
+    同分时用户手写规则优先（见下方 _sync 判断）。
     _EXACT_MATCH=True 时匹配需全字相等（区分大小写），否则包含匹配"""
     exact = _EXACT_MATCH
+    memo = _MATCH_MEMO
+    # 同一批规则 + 同一组 (渠道, 模型, host) 的结果只算一次：
+    # 历史重算/扫日志会重复 10 万次同样的键，800 条规则时这是数量级差异。
+    if memo["rules"] is not rules or memo["exact"] != exact:
+        memo["rules"] = rules
+        memo["map"] = {}
+        memo["exact"] = exact
+    key = (channel or "", model or "", url or "")
+    if key in memo["map"]:
+        return memo["map"][key]
     best, best_score = None, 0
     for r in rules or []:
         if r.get("enabled") is False:
@@ -337,16 +538,32 @@ def _match_rule(rules: list, channel: str, model: str, url: str):
             if r.get("model_match") and str(model or "") == str(r.get("model_match") or ""):
                 score += 2
             if r.get("channel_match") and str(channel or "") == str(r.get("channel_match") or ""):
-                score += 1
+                score += 3
         else:
             if r.get("url_match") and _url_loose_match(url or "", r.get("url_match") or ""):
                 score += 4
-            if r.get("model_match") and model and r["model_match"].lower() in str(model).lower():
-                score += 2
+            if r.get("model_match") and model:
+                mm = str(r["model_match"])
+                low_model = str(model).lower()
+                if mm.lower() in low_model:
+                    score += 2
+                else:
+                    # 分隔符不同也算命中：Gemini3.8flash ≈ gemini-3.8-flash
+                    mm_n, model_n = _norm_model(mm), _norm_model(model)
+                    if mm_n and model_n and mm_n in model_n:
+                        score += 2
             if r.get("channel_match") and channel and r["channel_match"].lower() in str(channel).lower():
-                score += 1
-        if score > best_score:
+                score += 3
+        # 同分时用户手写规则优先于自动同步的规则（_sync 标记），
+        # 保证"自己设过的一定生效"，同步规则只补空缺。
+        if score > best_score or (
+            score == best_score and best is not None
+            and best.get("_sync") and not r.get("_sync")
+        ):
             best_score, best = score, r
+    if len(memo["map"]) >= _MATCH_MEMO_MAX:
+        memo["map"].clear()
+    memo["map"][key] = best
     return best
 
 
@@ -366,14 +583,33 @@ def _rule_unit(r: dict) -> str:
     return "¥" if _rule_currency(r) != "积分" else "积分"
 
 
+def _rule_prices(r: dict, peak: bool) -> tuple[float, float, float]:
+    """取规则在「峰 / 谷」档位的三档单价 (缓存命中, 未命中, 输出)。
+
+    **逐字段回落**：只写了一半字段的规则（常见于 URL/渠道专属价）不会在另一个
+    时段被当成 0 元；显式写的 0（如免费缓存）照旧保留。
+    内存聚合与日志现算**共用这一个函数**，保证两条路径永远一致。
+    """
+    def _one(peak_key: str, off_key: str) -> float:
+        val = r.get(peak_key) if peak else r.get(off_key)
+        if val is None:
+            val = r.get(off_key if peak else peak_key)
+        try:
+            return float(val) if val is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    return _one("hit_peak", "hit_off"), _one("miss_peak", "miss_off"), _one("out_peak", "out_off")
+
+
 def _rule_cost_ex(r: dict, input_t: int, output_t: int, cached_t: int, t: datetime):
     """按规则算费用 → (金额, 币种)；无规则/未匹配返回 (None, 'CNY')"""
     if r is None:
         return None, "CNY"
-    peak = bool(r.get("peak_enabled", True)) and _is_peak_in(t, _windows_for_rule(r))
-    hit = r.get("hit_peak" if peak else "hit_off", 0) or 0
-    miss = r.get("miss_peak" if peak else "miss_off", 0) or 0
-    out = r.get("out_peak" if peak else "out_off", 0) or 0
+    prof = _profile_for_rule(r)
+    peak = bool(r.get("peak_enabled", True)) and _is_peak_in(
+        t, prof.get("windows") or [], bool(prof.get("weekend_peak")))
+    hit, miss, out = _rule_prices(r, peak)
     amt = (cached_t * hit + max(0, input_t - cached_t) * miss + output_t * out) / 1_000_000
     return amt, _rule_currency(r)
 
@@ -425,7 +661,10 @@ def _trim_jsonl(path: Path, max_size: int):
             lines = path.read_text(encoding="utf-8").splitlines()
             if len(lines) > max_size:
                 lines = lines[-max_size:]
-                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                # 原子替换：裁剪中途进程被杀也不会留下半截日志
+                tmp = path.with_suffix(path.suffix + ".trim")
+                tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                tmp.replace(path)
                 _LOG_TRIMMED.add(str(path))
             _JSONL_LINES[str(path)] = len(lines)
     except Exception as e:
@@ -703,19 +942,90 @@ class TokenStatsPlugin(BasePlugin):
         self.balance_unit = (bal.get("balance_unit", "元") or "元").strip() or "元"
 
         # ── 高级 ──
+        # ── 价格同步（models.dev；Magpie 的目录也来自这里）──
+        ps = cfg.get("section_pricing_sync", {}) or {}
+        self.pricing_sync_enabled = bool(ps.get("enable_pricing_sync", True))
+        # 默认值必须与 schema.json / README 一致：auto + 3 小时。
+        # （框架会注入 schema 默认值，但旧配置/直连加载时没有，代码兜底不能各说各话）
+        self.pricing_sync_mode = str(ps.get("pricing_sync_mode", "auto") or "auto").strip().lower()
+        if self.pricing_sync_mode not in ("suggest", "auto"):
+            self.pricing_sync_mode = "auto"
+        try:
+            self.pricing_sync_hours = max(1, min(720, int(ps.get("pricing_sync_hours", 3))))
+        except Exception:
+            self.pricing_sync_hours = 3
+        self.pricing_sync_url = str(ps.get("pricing_sync_url", "") or
+                                    "https://models.dev/api.json").strip()
+        self.pricing_sync_scope = str(ps.get("pricing_sync_scope", "used") or "used").strip().lower()
+        if self.pricing_sync_scope not in ("used", "all"):
+            self.pricing_sync_scope = "used"
+        self.pricing_sync_max = 800     # all 模式的上限，避免规则表膨胀拖慢匹配
+        self.pricing_sync_providers = [
+            x.strip().lower() for x in str(ps.get("pricing_sync_providers", "") or "").split(",") if x.strip()
+        ]
+        try:
+            self.pricing_fx = float(ps.get("pricing_fx_usd_cny", 7.2) or 7.2)
+        except Exception:
+            self.pricing_fx = 7.2
+        self.pricing_fx = min(50.0, max(1.0, self.pricing_fx))
+        self._pricing_sync_task = None
+        self._pricing_state: dict = {}    # {fetched_at, catalog, applied_at}
+        self._pricing_cache_path = None   # initialize 时赋值
+
         adv = cfg.get("section_advanced", {})
         max_log = adv.get("max_log_size", 100000)
         self.max_log_size = int(max_log) if max_log is not None else 100000
         idle = adv.get("session_idle_minutes", 30)
         self.session_idle_minutes = max(1, int(idle) if idle is not None else 30)
+        # 渲染图清理：保留张数 + 最长保留天数（0=只按张数）
+        try:
+            self.render_keep = max(1, min(200, int(adv.get("render_keep", 20))))
+        except Exception:
+            self.render_keep = 20
+        try:
+            self.render_max_age_days = max(0, min(365, int(adv.get("render_max_age_days", 7))))
+        except Exception:
+            self.render_max_age_days = 7
         expire = adv.get("session_expire_minutes", 30)
         # 会话内临时状态（来源继承/错误游标）无活动清理时间，秒；最小 1 分钟
         self.session_expire_seconds = max(1, int(expire) if expire is not None else 30) * 60
 
-        # ── 挂件（WebUI 悬浮小卡片，默认关闭）──
+        # ── 挂件（WebUI 悬浮小卡片，默认开启）──
         wid = cfg.get("section_widget", {})
         self.enable_widget = bool(wid.get("enable_widget", True))
         self.widget_compact = bool(wid.get("widget_compact", False))
+        self.enable_home_widget = bool(wid.get("enable_home_widget", True))
+        self.home_widget_r18 = bool(wid.get("home_widget_r18", True))
+
+        # ── 背景（在线随机二次元图源）──
+        bgc = cfg.get("section_background", {}) or {}
+        self.bg_enabled = bool(bgc.get("enable_online_bg", True))
+        self.bg_source = str(bgc.get("bg_source", "auto") or "auto").strip().lower()
+        try:
+            self.bg_interval = int(bgc.get("refresh_seconds", 60))
+        except Exception:
+            self.bg_interval = 60
+        # 0 = 不自动轮换；上限 1 小时，避免误填把浏览器刷爆
+        self.bg_interval = max(0, min(3600, self.bg_interval))
+        self.bg_r18_enabled = bool(bgc.get("enable_r18", False))
+        self.bg_r18_sessions = [
+            ln.strip() for ln in str(bgc.get("r18_sessions", "") or "").splitlines() if ln.strip()
+        ]
+        try:
+            self.bg_keep = max(1, min(200, int(bgc.get("bg_keep", 20))))
+        except Exception:
+            self.bg_keep = 20
+        self._bg_index: list[dict] = []   # 最近背景库（按时间升序），保留 bg_keep 张
+        # 解析结果缓存：{"sfw"/"r18": [url, ...]}，避免每次请求都打图源
+        self._bg_pool: dict[str, list[str]] = {}
+        self._bg_pool_at: dict[str, float] = {}
+        self._bg_lock = asyncio.Lock()
+        self._bg_refilling: set[str] = set()
+        self._bg_last = ""   # 渲染链路最近一次解析结果（同步构建时兜底用）
+        self._bg_last_served = ""   # 最近一次通过 /bg-random 下发给浏览器的图（下载用）
+        self._bg_served: dict[str, float] = {}   # 近期下发过的图 URL → 时间（下载校验，防货不对版/SSRF）
+        self._bg_file_for = ""      # 背景库里最近那张图对应的原始 URL
+        self._bg_last_file: Path | None = None   # 背景图本地缓存（工具结果/下载用）
 
         # ── 预警提醒 ──
         al = cfg.get("section_alert", {})
@@ -724,7 +1034,7 @@ class TokenStatsPlugin(BasePlugin):
         self.alert_deliveries = list(deliveries) if isinstance(deliveries, list) else []
         rules = al.get("alert_rules", [])
         self.alert_rules = list(rules) if isinstance(rules, list) else []
-        # 旧版默认话语自动迁移：v1.4.2 前默认模板（"⚠️ xxx预警：xxx 已达 xxx" / "📊 今日 tokens 已达 xxx"）
+        # 旧版默认话语自动迁移：v1.4.2 前默认模板（"xxx预警：xxx 已达 xxx" / "今日 tokens 已达 xxx"）
         # 被用户手动保存过的话，清空让新版默认生效（step 带「每新增 N 提醒一次」、llm 带「请告知用户情况」）；
         # 自定义话语（不含"预警："格式）保留
         for _r in self.alert_rules:
@@ -821,8 +1131,35 @@ class TokenStatsPlugin(BasePlugin):
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._log_path = self._data_dir / "usage-log.jsonl"
         self._bal_state_path = self._data_dir / "balance_state.json"
+        self._pricing_cache_path = self._data_dir / "pricing_models_dev.json"
 
-        self._load_history()
+        # 首页小组件：关闭时尽量在 3.5.0 上摘掉注册（否则会留一张空卡）；
+        # 旧核心没有运行时注销 API，就退化成"返回空串"。
+        if not self.enable_home_widget:
+            try:
+                unreg = getattr(self.ctx, "unregister_widget", None)
+                if callable(unreg):
+                    unreg(f"{PLUGIN_ID}:widget_home")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[token_stats] 注销首页小组件失败（忽略）: {e}")
+
+        try:
+            self._prune_render_output(self._data_dir / "output")
+        except Exception:
+            pass
+        self._cleanup_bg_files()
+
+        # 价格目录：载入上次缓存 + 到期自动刷新（auto 模式才会写入规则）
+        self._pricing_load_state()
+        asyncio.ensure_future(self._migrate_legacy_pricing_rules())
+        if self.pricing_sync_enabled:
+            self._pricing_sync_task = asyncio.ensure_future(self._pricing_sync_auto())
+
+        # 历史重算放到线程：10 万条日志约 1.5s，不能卡住事件循环（启动阶段同样适用）
+        try:
+            await asyncio.to_thread(self._load_history)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[token_stats] 历史加载失败（继续启动）: {e}")
         self._load_bal_states()
         self._load_err_stats()
         self._load_alert_state()
@@ -884,6 +1221,13 @@ class TokenStatsPlugin(BasePlugin):
             except asyncio.CancelledError:
                 pass
             self._log_err_task = None
+        if self._pricing_sync_task and not self._pricing_sync_task.done():
+            self._pricing_sync_task.cancel()
+            try:
+                await self._pricing_sync_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._pricing_sync_task = None
         # 退出前强制落盘错误统计与预警触发状态（绕过节流，热重载/重启不丢）
         self._maybe_save_err_stats(force=True)
         self._save_alert_state(force=True)
@@ -967,7 +1311,7 @@ class TokenStatsPlugin(BasePlugin):
         d = _rec_dur(rec)
         # 分桶按该记录命中的规则所引用的峰谷方案（改方案后热重载 → 历史重分桶）
         _rule = _match_rule(self.rules, rec.get("ch", ""), rec.get("m", ""), rec.get("h", ""))
-        peak = bool(_rule.get("peak_enabled", True)) and _is_peak_in(t, _windows_for_rule(_rule)) if _rule else _is_peak(t)
+        peak = _rule_is_peak(_rule, t)
         key = f"{rec.get('m', '')}\u001F{rec.get('ch', '')}\u001F{rec.get('h', '')}"
 
         ds = self._days.setdefault(day, {"r": 0, "v": 0, "i": 0, "o": 0, "c": 0, "e": 0, "aggs": {}})
@@ -1042,7 +1386,7 @@ class TokenStatsPlugin(BasePlugin):
         except Exception:
             rec_t = datetime.now()
         _rule = _match_rule(self.rules, rec.get("ch", ""), rec.get("m", ""), rec.get("h", ""))
-        peak = bool(_rule.get("peak_enabled", True)) and _is_peak_in(rec_t, _windows_for_rule(_rule)) if _rule else _is_peak(rec_t)
+        peak = _rule_is_peak(_rule, rec_t)
         agg = slots[1 if peak else 0]
         if agg is None:
             agg = slots[1 if peak else 0] = {"i": 0, "o": 0, "c": 0}
@@ -1391,9 +1735,7 @@ class TokenStatsPlugin(BasePlugin):
                 if agg is None:
                     continue
                 pk = bool(rule.get("peak_enabled", True)) and is_peak
-                hit = rule.get("hit_peak" if pk else "hit_off", 0) or 0
-                miss = rule.get("miss_peak" if pk else "miss_off", 0) or 0
-                out = rule.get("out_peak" if pk else "out_off", 0) or 0
+                hit, miss, out = _rule_prices(rule, pk)
                 amt = (agg["c"] * hit + max(0, agg["i"] - agg["c"]) * miss + agg["o"] * out) / 1_000_000
                 units[key] = units.get(key, 0.0) + amt
                 matched = True
@@ -1440,6 +1782,9 @@ class TokenStatsPlugin(BasePlugin):
         WebUI /stats 与渲染图共用这一份结果，各自再转成自己的展示形状——此前两处各写一份
         形状不同的值到同一个 (from,to) 键，互相读到对方的形状导致渲染图崩、看板费用显示 —。
         """
+        # 没有任何可用规则 ⇒ 不可能算出费用，直接返回，避免白扫 10 万条
+        if not self.rules or all(r.get("enabled") is False for r in self.rules):
+            return {}, False
         recs = self._read_records()
         fp = self._calc_fingerprint(recs)
         ck = (from_date, to_date)
@@ -1637,7 +1982,7 @@ class TokenStatsPlugin(BasePlugin):
             return f"{v:0.6f}".rstrip("0").rstrip(".")
 
         # M3：日志发生过裁剪 → 早期计费记录缺失，估算可能偏高，msg 附警告
-        tw = "（⚠ 日志曾裁剪，早期计费缺失，估算可能偏高）" if str(self._log_path) in _LOG_TRIMMED else ""
+        tw = "（注意：日志曾裁剪，早期计费缺失，估算可能偏高）" if str(self._log_path) in _LOG_TRIMMED else ""
 
         try:
             if anchor is not None and anchor_dt is not None:
@@ -2093,7 +2438,7 @@ class TokenStatsPlugin(BasePlugin):
                 # step 模式默认话语：体现「每新增 N 提醒一次」
                 msg = f"📈 {tname}预警：{r.get('target') or '全部'} 每新增 {r.get('threshold')} 提醒一次，当前已达 {v}{unit}"
             else:
-                msg = f"⚠️ {tname}预警：{r.get('target') or '全部'} 已达 {v}{unit}"
+                msg = f"{tname}预警：{r.get('target') or '全部'} 已达 {v}{unit}"
             if is_llm:
                 # llm 模式：bot 感知后主动告知用户
                 msg += "。请告知用户情况"
@@ -2141,7 +2486,7 @@ class TokenStatsPlugin(BasePlugin):
                     sess_name = await self._resolve_sid_name(self._sess["sid"])
                 except Exception:
                     sess_name = ""
-            png = await self._render_summary_png("", sess_name=sess_name, use_thread=True)
+            png = await self._render_summary_png("", sess_name=sess_name, use_thread=True, sid=sid)
             try:
                 await self.ctx.send_message_chain(sid, MessageChain([Image(image=str(png))]))
             except Exception as se:
@@ -2300,10 +2645,8 @@ class TokenStatsPlugin(BasePlugin):
                 cur = _rule_currency(rule)
                 unit = _rule_unit(rule)
                 key = f"{cur}|{unit}"
-                pk = bool(rule.get("peak_enabled", True)) and _is_peak_in(t, _windows_for_rule(rule))
-                hit_r = rule.get("hit_peak" if pk else "hit_off", 0) or 0
-                miss = rule.get("miss_peak" if pk else "miss_off", 0) or 0
-                out = rule.get("out_peak" if pk else "out_off", 0) or 0
+                pk = _rule_is_peak(rule, t)
+                hit_r, miss, out = _rule_prices(rule, pk)
                 amt = (int(rec.get("c", 0) or 0) * hit_r
                        + max(0, int(rec.get("i", 0) or 0) - int(rec.get("c", 0) or 0)) * miss
                        + int(rec.get("o", 0) or 0) * out) / 1_000_000
@@ -2790,20 +3133,70 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
 </body></html>"""
 
     async def _summary_html_safe(self, range_key: str = "", sess_name: str = "",
-                                use_thread: bool = False) -> str:
+                                use_thread: bool = False, sid=None,
+                                bg_out: dict | None = None) -> str:
         """构建概览 HTML，**绝不抛异常**（渲染图不再因为聚合/模板出错而整个发不出去）：
           1) 正常构建（use_thread=True 时丢线程，避免阻塞事件循环）
           2) 线程构建失败 → 事件循环内同步重试一次
              （排除「后台线程读聚合字典 / 主循环同时写入」这类并发改动引发的偶发失败）
           3) 仍失败 → 退化成纯文本版极简 HTML，仍然出图
         """
+        # 背景先解析（网络只在异步侧发生，且全程有超时/降级）
+        try:
+            bg_url = await self._render_bg_url(sid)
+        except Exception:  # noqa: BLE001
+            bg_url = ""
+        self._bg_last = bg_url
+        # 渲染用的背景：优先用"刚缓存下来的这份字节"内联成 data URI，
+        # 保证渲染出的图 == 落盘给 bot 的图（图源是随机接口，交给浏览器/渲染器
+        # 再去请求一次会拿到不同的图，就是"货不对版"）。
+        render_bg = bg_url
+        # 落一份本地缓存：工具结果里能告诉 bot「背景图在哪」，也便于复用/排查
+        if bg_url and str(bg_url).startswith("http"):
+            # 同一张图 10 分钟内不重复下载：连续出图/预警图共用一份缓存，省带宽也省等待
+            fp = getattr(self, "_bg_last_file", None)
+            fresh = False
+            try:
+                fresh = bool(
+                    fp and self._bg_file_for == bg_url and Path(fp).exists()
+                    and time.time() - Path(fp).stat().st_mtime < 600
+                )
+            except Exception:  # noqa: BLE001
+                fresh = False
+            if not fresh:
+                try:
+                    await asyncio.wait_for(self._cache_bg_bytes(bg_url), timeout=6)
+                except Exception:  # noqa: BLE001
+                    pass
+            # 缓存确实属于这张图 ⇒ 内联同一份字节，渲染结果与落盘文件逐字节一致
+            fp2 = getattr(self, "_bg_last_file", None)
+            if fp2 and self._bg_file_for == bg_url and Path(fp2).exists():
+                try:
+                    mime = {"jpg": "image/jpeg", "png": "image/png",
+                            "webp": "image/webp", "gif": "image/gif"}.get(
+                                Path(fp2).suffix.lstrip(".").lower(), "image/jpeg")
+                    render_bg = ("data:" + mime + ";base64,"
+                                 + base64.b64encode(Path(fp2).read_bytes()).decode())
+                except Exception:  # noqa: BLE001
+                    render_bg = bg_url
+        # 本次渲染实际用的背景（供调用方写工具结果，避免并发轮换时读到别的图）
+        if bg_out is not None:
+            if bg_url and str(bg_url).startswith("http"):
+                _fp = getattr(self, "_bg_last_file", None)
+                _ok = bool(_fp and self._bg_file_for == bg_url and Path(_fp).exists())
+                bg_out.update({"url": bg_url, "file": str(_fp) if _ok else "", "custom": False})
+            elif str(bg_url or "").startswith("data:image/"):
+                bg_out.update({"url": "", "file": "", "custom": True})
+            else:
+                bg_out.update({"url": "", "file": "", "custom": False})
         if use_thread:
             try:
-                return await asyncio.to_thread(self._build_summary_html, range_key, sess_name=sess_name)
+                return await asyncio.to_thread(
+                    self._build_summary_html, range_key, sess_name=sess_name, bg_url=render_bg)
             except Exception as e:
                 logger.warning(f"[token_stats] 概览 HTML 线程构建失败，事件循环内重试: {e}")
         try:
-            return self._build_summary_html(range_key, sess_name=sess_name)
+            return self._build_summary_html(range_key, sess_name=sess_name, bg_url=render_bg)
         except Exception:
             # exception 级别打完整堆栈：只打一行 message 的话这类问题很难定位
             logger.exception("[token_stats] 概览 HTML 构建失败，退化为纯文本版渲染图")
@@ -2815,11 +3208,13 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         return self._fallback_summary_html(text)
 
     async def _render_summary_png(self, range_key: str = "", sess_name: str = "",
-                                  use_thread: bool = False) -> Path:
+                                  use_thread: bool = False, sid=None,
+                                  bg_out: dict | None = None) -> Path:
         """概览 HTML → PNG，成功返回文件路径，彻底失败才抛异常（浏览器不可用等环境问题）。
         两次尝试：第 2 次剥掉背景图 <img class="bg">（外网随机图 / data URI 背景是渲染里
         唯一的外部依赖，去掉后纯色背景一定能画出来）。截图产出空文件也算失败并重试。"""
-        html_doc = await self._summary_html_safe(range_key, sess_name=sess_name, use_thread=use_thread)
+        html_doc = await self._summary_html_safe(
+            range_key, sess_name=sess_name, use_thread=use_thread, sid=sid, bg_out=bg_out)
         out_dir = self._data_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
         wait_js = ("document.querySelectorAll('img.bg').length===0 || "
@@ -2845,27 +3240,450 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                     html_doc = stripped
         raise RuntimeError(f"渲染截图两次均失败: {last_err}")
 
-    @staticmethod
-    def _prune_render_output(out_dir: Path):
-        """清理旧渲染图：只保留最近 20 张（按文件名时间戳排序，最旧先删）"""
+    def _prune_render_output(self, out_dir: Path):
+        """清理旧渲染图：先按保留期（mtime）删过期，再按张数保留最近 N 张。
+
+        两重限制是有意的——只按张数会在"一天渲染几百张"时留下很老的图，
+        只按天数会在"长期不渲染"时把历史图删光；两个都可以配（0 关掉天数限制）。
+        """
         try:
-            old = sorted(out_dir.glob("summary_*.png"), key=lambda p: p.name)
-            for p in old[:-20]:
-                p.unlink(missing_ok=True)
+            files = sorted(out_dir.glob("summary_*.png"), key=lambda p: p.name)
         except Exception:
+            return
+        keep = getattr(self, "render_keep", 20)
+        age_days = getattr(self, "render_max_age_days", 7)
+        if age_days > 0:
+            cutoff = time.time() - age_days * 86400
+            for p in list(files):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink(missing_ok=True)
+                        files.remove(p)
+                except Exception:
+                    continue
+        for p in files[:-keep] if len(files) > keep else []:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    # ── 在线随机背景：图源解析 ─────────────────────────────
+    #
+    # 设计要点：
+    #   · 图片直出源（alcy/r10086/loliapi/pic.re）不需要服务端中转，把 URL 交给
+    #     浏览器即可 —— 零服务端带宽、零阻塞；多个源组成池子轮换。
+    #   · JSON 源（lolicon/purrbot/nekos）只在启用 R18 时参与，服务端解析一次
+    #     拿直链，结果进池子缓存（TTL 5 分钟），避免每次刷新都打上游。
+    #   · 所有网络调用都有超时且**不会抛异常**：源挂了就降级到下一个，全挂回纯色。
+
+    @staticmethod
+    def _bg_json_get(obj, path):
+        """按 (key, index, key...) 从 JSON 里取一个 http(s) 字符串。"""
+        cur = obj
+        for key in path:
+            if isinstance(key, int):
+                if not isinstance(cur, list) or len(cur) <= key:
+                    return None
+                cur = cur[key]
+            else:
+                if not isinstance(cur, dict):
+                    return None
+                cur = cur.get(key)
+            if cur is None:
+                return None
+        if isinstance(cur, str) and cur.startswith("http"):
+            return cur
+        return None
+
+    async def _bg_fetch_json(self, url: str, path) -> str:
+        """取 JSON 源里的图片直链；任何失败都返回空串（绝不抛）。"""
+        if not _HAS_AIOHTTP:
+            return ""
+        try:
+            timeout = aiohttp.ClientTimeout(total=BG_FETCH_TIMEOUT)
+            headers = {"User-Agent": BG_UA, "Accept": "application/json,*/*"}
+            proxy = _bg_proxy_url()
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+                async with sess.get(url, proxy=proxy) as resp:
+                    if resp.status != 200:
+                        return ""
+                    data = await resp.json(content_type=None)
+            return self._bg_json_get(data, path) or ""
+        except Exception as e:  # noqa: BLE001
+            if self.debug_log:
+                logger.debug(f"[token_stats] 背景源 {urlparse(url).netloc} 解析失败: {e}")
+            return ""
+
+    def _bg_chain(self, r18: bool = False, orientation: str = "any"):
+        """候选源列表（含降级顺序）。
+
+        · 指定了 bg_source：该源排最前，其余仍作为降级（保证"有图"优先于"只用某个源"）。
+        · R18：先用 R18 源，全挂再退普通图（普通图对任何会话都安全）。
+        · orientation：land/portrait 时优先取该方向的地址，源没提供就回落 any。
+        """
+        o = orientation if orientation in BG_ORIENTATIONS else "any"
+        img = []
+        for entry in BG_IMAGE_SOURCES:
+            urls = entry[2] if isinstance(entry[2], dict) else {}
+            exact = (o != "any" and o in urls)
+            img.append((0 if (exact or o == "any") else 1,
+                        ("image", entry[0], _bg_src_url(entry, o))))
+        img = [c for _rank, c in sorted(img, key=lambda x: x[0])]
+        js = [("json", sid, url, path) for sid, _n, url, path in BG_JSON_SOURCES]
+        chain = (js + img) if r18 else img
+        want = (self.bg_source or "auto").strip().lower()
+        if want and want != "auto":
+            head = [c for c in chain if c[1] == want]
+            if not head and want in {c[1] for c in js}:
+                # 显式选了 R18 源但当前会话不允许 R18 ⇒ 仍然只用普通图
+                head = []
+            if head:
+                chain = head + [c for c in chain if c[1] != want]
+        # 去重（保持顺序）
+        seen, out = set(), []
+        for c in chain:
+            if c[1] in seen:
+                continue
+            seen.add(c[1])
+            out.append(c)
+        return out
+
+    async def _bg_resolve_one(self, cand) -> str:
+        if cand[0] == "image":
+            return cand[2]
+        return await self._bg_fetch_json(cand[2], cand[3])
+
+    def _bg_seed_pool(self, key: str, r18: bool, orientation: str = "any") -> list[str]:
+        """图片直出源是即时可用 URL：首次访问直接铺满池子（零网络开销）。
+
+        指定方向时只铺"真的有该方向地址"的源（避免横图被塞进竖屏轮换），
+        一个都没有才退回全部。
+        """
+        if not key.startswith("sfw"):
+            return []
+        chain = [c for c in self._bg_chain(False, orientation) if c[0] == "image"]
+        if orientation in ("land", "portrait"):
+            exact = []
+            for c in chain:
+                for entry in BG_IMAGE_SOURCES:
+                    urls = entry[2] if isinstance(entry[2], dict) else {}
+                    if entry[0] == c[1] and orientation in urls:
+                        exact.append(c[2])
+                        break
+            if exact:
+                return exact
+        return [c[2] for c in chain]
+
+    async def _bg_pick(self, *, r18: bool = False, index=None, orientation: str = "any") -> str:
+        """挑一张背景图直链。池子有货就直接给（零延迟），没有才解析。
+
+        index=None 时随机取（首屏用）；给具体值时按下标取（前端失败重试时换源用）。
+        orientation：land / portrait / any —— 决定用哪个方向的源。
+        """
+        o = orientation if orientation in BG_ORIENTATIONS else "any"
+        key = ("r18" if r18 else "sfw") + ":" + o
+        now = time.time()
+        stale = (now - self._bg_pool_at.get(key, 0.0)) > BG_POOL_TTL
+        async with self._bg_lock:
+            pool = list(self._bg_pool.get(key) or [])
+            if not pool or stale:
+                seed = self._bg_seed_pool(key, r18, o)
+                if seed:
+                    pool = seed
+                    self._bg_pool[key] = seed
+                    self._bg_pool_at[key] = now
+        if pool:
+            if index is None:
+                return pool[random.randrange(len(pool))]
+            return pool[index % len(pool)]
+
+        # 池子空（R18 首次 / 直出源被清空）⇒ 现场解析一个。
+        # 必须有时限：R18 源是 JSON 接口，最坏情况 4 个源各超时 10s 会把渲染拖到几十秒。
+        url = ""
+        deadline = time.time() + (6.0 if r18 else 10.0)
+        for cand in self._bg_chain(r18, o):
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            try:
+                url = await asyncio.wait_for(self._bg_resolve_one(cand), timeout=remain)
+            except asyncio.TimeoutError:
+                break
+            if url:
+                break
+        if not url and r18:
+            # R18 源全部超时/失效 ⇒ 退普通直出图，保证"有背景"而不是纯色
+            seed = self._bg_seed_pool("sfw:" + o, False, o)
+            if seed:
+                url = random.choice(seed)
+        if url:
+            async with self._bg_lock:
+                lst = self._bg_pool.setdefault(key, [])
+                if url not in lst:
+                    lst.append(url)
+                    del lst[:-BG_POOL_MAX]
+                self._bg_pool_at[key] = now
+            self._bg_prefetch(key, r18, o)
+        return url
+
+    def _bg_prefetch(self, key: str, r18: bool, orientation: str = "any") -> None:
+        """后台补池（不阻塞本次响应）。并发去重，失败静默。"""
+        if key in self._bg_refilling:
+            return
+        self._bg_refilling.add(key)
+
+        async def _warm():
+            try:
+                for _ in range(2):
+                    url = ""
+                    for cand in self._bg_chain(r18, orientation):
+                        url = await self._bg_resolve_one(cand)
+                        if url:
+                            break
+                    if not url:
+                        break
+                    async with self._bg_lock:
+                        lst = self._bg_pool.setdefault(key, [])
+                        if url not in lst:
+                            lst.append(url)
+                            del lst[:-BG_POOL_MAX]
+                        self._bg_pool_at[key] = time.time()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._bg_refilling.discard(key)
+
+        try:
+            asyncio.ensure_future(_warm())
+        except Exception:  # noqa: BLE001
+            self._bg_refilling.discard(key)
+
+    def _r18_allowed_for(self, sid) -> bool:
+        """会话是否允许 R18 背景：总开关 + 白名单前缀匹配，缺一不可。"""
+        if not self.bg_r18_enabled or not self.bg_r18_sessions or not sid:
+            return False
+        sid = str(sid)
+        return any(sid == p or sid.startswith(p) for p in self.bg_r18_sessions)
+
+    async def _download_bg(self, url: str):
+        """取背景图字节 → (bytes, content_type)；失败返回 (b"", "")。上限 8MB。"""
+        if not _HAS_AIOHTTP or not url or not str(url).startswith("http"):
+            return b"", ""
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            headers = {"User-Agent": BG_UA, "Accept": "image/*,*/*;q=0.8"}
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+                async with sess.get(url, proxy=_bg_proxy_url()) as resp:
+                    if resp.status != 200:
+                        return b"", ""
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    # 只接受位图：SVG 也能带脚本，虽然这里只用于 <img>/下载，仍不接受
+                    if ctype not in ("image/jpeg", "image/jpg", "image/png", "image/x-png",
+                                     "image/webp", "image/gif", "image/avif"):
+                        return b"", ""
+                    data = await resp.content.read(8 * 1024 * 1024 + 1)
+            if not data or len(data) > 8 * 1024 * 1024:
+                return b"", ""
+            return data, ctype
+        except Exception as e:  # noqa: BLE001
+            if self.debug_log:
+                logger.debug(f"[token_stats] 背景图下载失败 {url[:60]}: {e}")
+            return b"", ""
+
+    # ── 背景库（最近 N 张，默认 20）：文件名带时间戳，路径稳定可反查 ──
+    def _bg_lib_dir(self) -> Path:
+        d = self._data_dir / "bg"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _bg_index_path(self) -> Path:
+        return self._data_dir / "bg_index.json"
+
+    def _bg_save_index(self) -> None:
+        try:
+            tmp = self._bg_index_path().with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._bg_index, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._bg_index_path())
+        except Exception:  # noqa: BLE001
             pass
 
-    def _render_bg_url(self) -> str:
-        """渲染图背景 URL：优先用户自定义背景（前端同步到插件数据目录 bg_custom.jpg，
-        转 data URI 内联，渲染不依赖外网）；否则返回线上随机图 URL（由 Playwright
-        浏览器加载，与 WebUI 看板同源）。两种都没有 → 空串 = 纯色背景。"""
+    def _bg_prune_library(self) -> None:
+        """只保留最近 bg_keep 张；文件缺失的条目一并丢掉。"""
+        keep = max(1, min(200, int(getattr(self, "bg_keep", 20) or 20)))
+        d = self._bg_lib_dir()
+        self._bg_index = [e for e in self._bg_index
+                          if isinstance(e, dict) and e.get("file") and (d / e["file"]).exists()]
+        while len(self._bg_index) > keep:
+            old = self._bg_index.pop(0)
+            try:
+                (d / old["file"]).unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._bg_index:
+            latest = d / self._bg_index[-1]["file"]
+            self._bg_last_file = latest
+            self._bg_file_for = str(self._bg_index[-1].get("url") or "")
+        self._bg_save_index()
+
+    def _bg_load_index(self) -> None:
+        """载入索引 + 迁移旧版单文件 bg_last.* + 清理残留 tmp。"""
+        try:
+            raw = json.loads(self._bg_index_path().read_text(encoding="utf-8"))
+            self._bg_index = raw if isinstance(raw, list) else []
+        except Exception:  # noqa: BLE001
+            self._bg_index = []
+        # 旧版单文件（升级用户）：把最新一张搬进背景库，其余删除
+        try:
+            legacy = sorted(self._data_dir.glob("bg_last.*"),
+                            key=lambda p: p.stat().st_mtime, reverse=True)
+            d = self._bg_lib_dir()
+            for i, f in enumerate(legacy):
+                if f.suffix == ".tmp":
+                    f.unlink(missing_ok=True)
+                    continue
+                if i == 0 and f.suffix in (".jpg", ".png", ".webp", ".gif"):
+                    mt = f.stat().st_mtime
+                    name = f"bg_{datetime.fromtimestamp(mt).strftime('%Y%m%d_%H%M%S')}_legacy{f.suffix}"
+                    target = d / name
+                    if not target.exists():
+                        f.replace(target)
+                        self._bg_index.append({"file": name, "url": "", "at": int(mt),
+                                               "time": datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M:%S")})
+                else:
+                    f.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        # 索引丢失/新拷贝：把目录里已有但索引没登记的文件收养进来
+        try:
+            d = self._bg_lib_dir()
+            known = {str(e.get("file")) for e in self._bg_index}
+            for f in d.glob("bg_*.*"):
+                if f.suffix.lower() not in (".jpg", ".png", ".webp", ".gif"):
+                    continue
+                if f.name in known:
+                    continue
+                mt = f.stat().st_mtime
+                self._bg_index.append({"file": f.name, "url": "", "at": int(mt),
+                                       "time": datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M:%S")})
+        except Exception:  # noqa: BLE001
+            pass
+        # 陈旧 tmp
+        try:
+            cutoff = time.time() - 3600
+            for tmp in list(self._bg_lib_dir().glob("*.tmp")):
+                if tmp.stat().st_mtime < cutoff:
+                    tmp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        self._bg_index.sort(key=lambda e: (e.get("at") or 0))
+        self._bg_prune_library()
+
+    def _bg_entry_for(self, url: str) -> dict | None:
+        """按 URL 找最近一张（下载/渲染取同一份字节）。"""
+        for e in reversed(self._bg_index):
+            if str(e.get("url") or "") == str(url or ""):
+                return e
+        return None
+
+    def _bg_latest_entry(self) -> dict | None:
+        return self._bg_index[-1] if self._bg_index else None
+
+    def _save_bg_data(self, data: bytes, ctype: str, url: str = "") -> Path | None:
+        """背景字节入库：data/bg/<时间戳>_<随机>.<ext>，只保留最近 bg_keep 张。
+
+        与旧版"单文件覆盖"不同，每次下载/轮换都是**独立文件**——bot 之后引用
+        某张图的路径不会被下一次轮换覆盖；下载也能按 URL 找回对应那一张。
+        """
+        if not data:
+            return None
+        ext = {"image/jpeg": ".jpg", "image/png": ".png",
+               "image/webp": ".webp", "image/gif": ".gif"}.get(ctype, ".jpg")
+        try:
+            d = self._bg_lib_dir()
+            now = time.time()
+            base = f"bg_{datetime.fromtimestamp(now).strftime('%Y%m%d_%H%M%S')}"
+            name = base + ext
+            n = 2
+            while (d / name).exists():   # 同一秒内多张：-2、-3…
+                name = f"{base}-{n}{ext}"
+                n += 1
+            target = d / name
+            tmp = d / (name + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(target)
+            self._bg_index.append({
+                "file": name,
+                "url": str(url or ""),
+                "at": int(now),
+                "time": datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            self._bg_last_file = target
+            self._bg_file_for = str(url or "")
+            self._bg_prune_library()
+            return target
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _cleanup_bg_files(self) -> None:
+        """兼容旧调用：等价于载入/修剪背景库（启动时调用）。"""
+        self._bg_load_index()
+
+    async def _cache_bg_bytes(self, url: str) -> str:
+        """把当前背景存进背景库（data/bg/…），返回本地路径。
+
+        用途：① 工具结果里告诉 bot「背景图在哪」，之后想发就能直接发；
+              ② 前端「下载背景」走同一份缓存，不必二次请求图源。
+
+        同时记录 **这份文件对应哪个 URL**（_bg_file_for）：只有两者一致时才会把
+        路径写进工具结果——否则宁可不说，也不能给 bot 一个"上一张图"的路径。
+        """
+        data, ctype = await self._download_bg(url)
+        saved = self._save_bg_data(data, ctype, url)
+        if saved:
+            return str(saved)
+        self._bg_file_for = ""
+        return ""
+
+    def _bg_source_name(self, url: str) -> str:
+        """反查图源显示名（用于日志/工具结果）。"""
+        try:
+            for entry in BG_IMAGE_SOURCES:
+                if url in (entry[2] or {}).values():
+                    return entry[1]
+        except Exception:  # noqa: BLE001
+            pass
+        for sid, name, _u, _p in BG_JSON_SOURCES:
+            if sid in (url or ""):
+                return name
+        return "在线图源"
+
+    def _custom_bg_data_uri(self) -> str:
+        """自定义背景 → data URI。按文件 mtime 缓存，避免每次渲染都读 2MB + base64。"""
         try:
             p = self._data_dir / "bg_custom.jpg"
-            if p.exists() and p.stat().st_size > 0:
-                return "data:image/jpeg;base64," + base64.b64encode(p.read_bytes()).decode()
-        except Exception:
+            st = p.stat()
+            if st.st_size > 0:
+                cached = getattr(self, "_custom_bg_cache", None)
+                if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+                    return cached[2]
+                uri = "data:image/jpeg;base64," + base64.b64encode(p.read_bytes()).decode()
+                self._custom_bg_cache = (st.st_mtime, st.st_size, uri)
+                return uri
+        except Exception:  # noqa: BLE001
             pass
-        return "https://image.astrdark.cyou/random?type=img&dir=image&orientation=auto&t=" + str(int(time.time()))
+        return ""
+
+    async def _render_bg_url(self, sid=None) -> str:
+        """渲染图背景：自定义图（内联，不依赖外网）优先；否则按会话权限选在线图源。
+
+        返回空串 = 纯色背景（渲染链路会跳过 <img class="bg">，不会等超时）。
+        """
+        custom = self._custom_bg_data_uri()
+        if custom:
+            return custom
+        if not self.bg_enabled:
+            return ""
+        return await self._bg_pick(r18=self._r18_allowed_for(sid), orientation="land")
 
     def _render_spark_svg(self, vols) -> str:
         """迷你走势线（与 WebUI sparkHtml 一致：44x26 折线+面积）"""
@@ -2894,7 +3712,8 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                     bits.append(f'<span class="pts">{amt:,.4f}</span>')
         return " + ".join(bits) if bits else '<span class="cost">—</span>'
 
-    def _build_summary_html(self, range_key: str = "", sess_name: str = "") -> str:
+    def _build_summary_html(self, range_key: str = "", sess_name: str = "",
+                            bg_url: str | None = None) -> str:
         """构建概览首页完整 HTML（对齐 WebUI 概览页：快照栏 + 五范围卡 + 错误卡 + 按天历史 + 今日小时）。
         数据全部来自插件内存聚合（与 /stats、/history 同源），不依赖 WebUI 前端。
         sess_name：会话显示名（由调用方在 async 上下文 await _resolve_sid_name 后传入）。"""
@@ -2946,7 +3765,8 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
             label = RANGE_LABELS[k]
             cards.append(
                 f'<div class="card" data-k="{k}"><div class="k">{_esc(label)}</div>'
-                f'<div class="topline"><div class="v">{_fmt4(b["v"])}</div>{sp}</div>'
+                f'<div class="topline"><div class="v">{_fmt4(b["v"])}</div>'
+                + (f'<div class="spark">{sp}</div>' if sp else '') + '</div>'
                 f'<div class="d">{_fmt_num(b["r"])} 轮 · 输入 {_fmt_num(b["i"])} · 输出 {_fmt_num(b["o"])} · 缓存 {_fmt_num(b["c"])} · 命中率 <span class="rate">{rate}</span></div>'
                 f'<div class="d">费用 {cost}' + (f' · 出错 <span class="bad">{errs}</span>' if errs else '') + '</div>'
                 + _dur_line(b) + '</div>')
@@ -3006,7 +3826,9 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                     bal_bits.append(f'<span class="bal-bad">● {_esc(name)} 探测失败</span>')
             bal_html = '<div class="bal">' + "".join(bal_bits) + '</div>' if bal_bits else ""
 
-        bg = self._render_bg_url()
+        # bg_url 由 _summary_html_safe 预先解析好（含自定义图/R18 权限）；
+        # None = 旧调用路径，退回最近一次结果，绝不在同步函数里发网络请求。
+        bg = self._bg_last if bg_url is None else bg_url
         bg_layer = ""
         if bg:
             bg_layer = f'<img class="bg" src="{_esc(bg)}" alt="">'
@@ -3094,7 +3916,9 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     sess_name = await self._resolve_sid_name(self._sess["sid"])
                 except Exception:
                     sess_name = ""
-            png = await self._render_summary_png(range_key, sess_name=sess_name)
+            bg_info: dict = {}
+            png = await self._render_summary_png(range_key, sess_name=sess_name, sid=sid,
+                                                 bg_out=bg_info)
             # 直发图片：偶发网络/适配器抖动重试一次（图已经渲染好了，白丢太可惜）
             try:
                 await self.ctx.send_message_chain(sid, MessageChain([Image(image=str(png))]))
@@ -3104,7 +3928,18 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 await self.ctx.send_message_chain(sid, MessageChain([Image(image=str(png))]))
             # 文本摘要（bot 自行组织语言转述）
             text = self._build_summary_text(range_key)
-            return f"已发送渲染概览图到会话。数据摘要：\n{text}"
+            note = ""
+            try:
+                # 只信本次渲染的快照：期间看板轮换/别的渲染改了全局变量也不会串图
+                bg_now = str(bg_info.get("url") or "")
+                fp = bg_info.get("file") or ""
+                if bg_now and fp and Path(fp).exists():
+                    note = f"\n背景图：{self._bg_source_name(bg_now)} · {fp}"
+                elif bg_info.get("custom"):
+                    note = "\n背景图：自定义背景（已内联，不依赖外网）"
+            except Exception:  # noqa: BLE001
+                note = ""
+            return f"已发送渲染概览图到会话。数据摘要：\n{text}{note}"
         except Exception as e:
             logger.warning(f"[token_stats] 渲染图失败，降级纯文本: {e}")
             if self.debug_log:
@@ -3648,7 +4483,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                                      "ds": 0.0, "dc": 0, "dmin": None, "dmax": None})
                 a["r"] += 1; a["i"] += i; a["o"] += o; a["c"] += c; a["v"] += v
                 _dur_acc(a, dval)
-                _ts = t.strftime("%Y-%m-%d %H:%M:%S")
+                # 记录里本来就是 ISO 字符串，直接复用；strftime 在 10 万条级别是热点
+                _ts = str(r.get("t", ""))[:19].replace("T", " ") or f"{day} 00:00:00"
                 if _ts > a["last_at"]:
                     a["last_at"] = _ts
                 if amt is not None:
@@ -3806,7 +4642,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             i, o, c, v = r.get("i", 0), r.get("o", 0), r.get("c", 0), r.get("v", 0)
             a["r"] += 1; a["i"] += i; a["o"] += o; a["c"] += c; a["v"] += v
             _dur_acc(a, _rec_dur(r))
-            _ts = t.strftime("%Y-%m-%d %H:%M:%S")
+            _ts = str(r.get("t", ""))[:19].replace("T", " ") or f"{day} 00:00:00"
             if _ts > a["last_at"]:
                 a["last_at"] = _ts
             rule = _match_rule(self.rules, r.get("ch", ""), r.get("m", ""), r.get("h", ""))
@@ -4010,9 +4846,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 if agg is None:
                     continue
                 pk = bool(rule.get("peak_enabled", True)) and is_peak
-                hit = rule.get("hit_peak" if pk else "hit_off", 0) or 0
-                miss = rule.get("miss_peak" if pk else "miss_off", 0) or 0
-                out = rule.get("out_peak" if pk else "out_off", 0) or 0
+                hit, miss, out = _rule_prices(rule, pk)
                 amt = (agg["c"] * hit + max(0, agg["i"] - agg["c"]) * miss + agg["o"] * out) / 1_000_000
                 m = per.setdefault(model or "未知", {"name": model or "未知", "cny": 0.0, "pts": 0.0})
                 if cur == "积分":
@@ -4116,6 +4950,180 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             sources.append(item)
         return {"interval": max(60, self.balance_interval), "unit": self.balance_unit, "sources": sources}
 
+    @register.api(method="GET", path="/bg-file", auth=True)
+    def _bg_is_served(self, url: str) -> bool:
+        """u= 是否是我们近期下发过的图（容忍百分号编码差异）。"""
+        if url in self._bg_served:
+            return True
+        try:
+            from urllib.parse import quote, unquote
+            cands = {unquote(url), quote(url, safe=""), quote(url, safe=":/?&=%")}
+            for c in cands:
+                if c in self._bg_served:
+                    return True
+            return any(unquote(k) == unquote(url) for k in self._bg_served)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _bg_mark_served(self, url: str) -> None:
+        """记录"这张图确实由我们下发过"，供 /bg-file 校验。只留最近 64 个。"""
+        if not url:
+            return
+        now = time.time()
+        self._bg_served[url] = now
+        if len(self._bg_served) > 64:
+            for k, _t in sorted(self._bg_served.items(), key=lambda kv: kv[1])[:len(self._bg_served) - 64]:
+                self._bg_served.pop(k, None)
+        # 超过 2 小时的记录清掉（图源直链一般带时效）
+        for k, t in list(self._bg_served.items()):
+            if now - t > 7200:
+                self._bg_served.pop(k, None)
+
+    async def api_bg_file(self, request: Request):
+        """下载「当前这张」背景图：自定义图直接给文件，在线图源服务端代取一次。
+
+        返回 attachment，浏览器点一下即可存到本地；同时把这份字节写成
+        data/bg/…，工具结果里给 bot 的路径与这里共用同一份文件。
+        """
+        custom = self._custom_bg_data_uri()
+        if custom:
+            try:
+                data = base64.b64decode(custom.split(",", 1)[1])
+            except Exception:  # noqa: BLE001
+                data = b""
+            if not data:
+                return Response(status_code=404, headers={"Cache-Control": "no-store"})
+            # 自定义背景单独存 bg_custom.jpg，不进"最近 N 张"随机库（避免重复占位）
+            return Response(
+                content=data, media_type="image/jpeg",
+                headers={"Content-Disposition": 'attachment; filename="kira-bg-custom.jpg"',
+                         "Cache-Control": "no-store"},
+            )
+        q = request.query_params
+        orient = str(q.get("o", "land") or "land").strip().lower()
+        if orient not in BG_ORIENTATIONS:
+            orient = "land"
+        r18 = str(q.get("r18", "")).lower() in ("1", "true", "yes")
+        # 前端把"正在展示的那张图"的最终 URL 传上来（u=），只接受我们下发过的地址：
+        # 既保证下载的就是眼前这张，也避免被当成任意 URL 代理（SSRF）。
+        want = str(q.get("u", "") or "").strip()
+        url = ""
+        if want:
+            if not self._bg_is_served(want):
+                return Response(status_code=400, headers={"Cache-Control": "no-store"})
+            url = want
+        # 没有/拿不到时，退回"最近一次下发"或现挑一张
+        if not url:
+            url = getattr(self, "_bg_last_served", "") or ""
+        if not url:
+            url = await self._bg_pick(r18=(r18 and self.bg_r18_enabled), orientation=orient)
+        if not url:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        # 背景库按 URL 找到对应那张（没有 u= 时取最新一张），直接原样返回
+        entry = self._bg_entry_for(url) if url else self._bg_latest_entry()
+        fp = (self._bg_lib_dir() / entry["file"]) if entry else None
+        if fp and Path(fp).exists():
+            try:
+                raw = Path(fp).read_bytes()
+                if raw:
+                    ctype = {"jpg": "image/jpeg", "png": "image/png",
+                             "webp": "image/webp", "gif": "image/gif"}.get(
+                                 Path(fp).suffix.lstrip(".").lower(), "image/jpeg")
+                    ext = Path(fp).suffix or ".jpg"
+                    return Response(
+                        content=raw, media_type=ctype,
+                        headers={"Content-Disposition": f'attachment; filename="kira-bg-{int(time.time())}{ext}"',
+                                 "Cache-Control": "no-store"},
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        data, ctype = await self._download_bg(url)
+        if not data:
+            return Response(status_code=502, headers={"Cache-Control": "no-store"})
+        if self._save_bg_data(data, ctype, url):
+            self._bg_file_for = url
+        ext = {"image/jpeg": ".jpg", "image/png": ".png",
+               "image/webp": ".webp", "image/gif": ".gif"}.get(ctype, ".jpg")
+        return Response(
+            content=data, media_type=ctype,
+            headers={"Content-Disposition": f'attachment; filename="kira-bg-{int(time.time())}{ext}"',
+                     "Cache-Control": "no-store"},
+        )
+
+    @register.api(method="GET", path="/bg-config", auth=True)
+    async def api_bg_config(self):
+        """背景能力与参数：前端据此决定是否显示 R18 开关、轮换间隔。"""
+        return {
+            "enabled": self.bg_enabled,
+            "r18_allowed": self.bg_r18_enabled,
+            "interval": self.bg_interval,
+            "source": self.bg_source,
+            "sources": [
+                {"id": s[0], "name": s[1],
+                 "orientations": sorted(k for k in (s[2] or {}) if k)}
+                for s in BG_IMAGE_SOURCES
+            ],
+            "orientations": list(BG_ORIENTATIONS),
+        }
+
+    @register.api(method="GET", path="/bg-random", auth=True)
+    async def api_bg_random(self, request: Request):
+        """随机背景图。
+
+        默认**服务端代理下发**（先抓字节再返回，约 100–400KB/张）：这样浏览器显示的
+        字节与落盘给下载/工具结果的是同一份，不会出现"图源随机、下载/发给 bot 的却是
+        另一张"。`redirect=1` 用于首页卡片这类无需下载的展示位，走 302 省带宽。
+        `n` 是前端失败重试计数，用于换下一个源；`r18=1` 需插件配置允许。
+        """
+        q = request.query_params
+        r18 = str(q.get("r18", "")).lower() in ("1", "true", "yes")
+        orient = str(q.get("o", "any") or "any").strip().lower()
+        if orient not in BG_ORIENTATIONS:
+            orient = "any"
+        try:
+            n = max(0, int(q.get("n", "0") or 0))
+        except Exception:
+            n = 0
+        if not self.bg_enabled:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        url = await self._bg_pick(
+            r18=(r18 and self.bg_r18_enabled),
+            index=(None if n == 0 else n - 1),
+            orientation=orient,
+        )
+        if not url:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        self._bg_mark_served(url)
+        if str(q.get("redirect", "")).lower() in ("1", "true", "yes"):
+            # 无下载需求的展示位（首页卡片）：走 302，省服务端带宽
+            return RedirectResponse(url, status_code=302, headers={
+                "Cache-Control": "no-store, max-age=0", "Referrer-Policy": "no-referrer"})
+        # **服务端代理下发**：先把字节抓下来再返回给浏览器。
+        # 这是"下载/机器人路径=眼前这张"的根：图源是随机接口，302 让浏览器自己取、
+        # 下载时再取一次，拿到的会是另一张（货不对版）。代理后同一份字节既显示、
+        # 也落盘给下载/工具结果用。单张约 100–400KB，60 秒轮换 ≈ 20MB/小时。
+        data, ctype = await self._download_bg(url)
+        if data:
+            saved = self._save_bg_data(data, ctype, url)
+            self._bg_last_served = url
+            self._bg_file_for = url if saved else ""
+            return Response(
+                content=data, media_type=ctype,
+                headers={"Cache-Control": "no-store, max-age=0",
+                         "Referrer-Policy": "no-referrer"},
+            )
+        # 抓取失败：退回 302，至少还有图（此时下载无法保证是同一张）
+        self._bg_last_served = url
+        self._bg_mark_served(url)
+        return RedirectResponse(
+            url,
+            status_code=302,
+            headers={
+                "Cache-Control": "no-store, max-age=0",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
     @register.api(method="POST", path="/bg-sync", auth=True)
     async def api_bg_sync(self, request: Request):
         """前端把自定义背景图（data URL）同步到服务端，供渲染图模式使用。
@@ -4127,13 +5135,18 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
         data = body.get("data") or ""
         try:
             if data.startswith("data:image/"):
+                # 先按字符串长度挡一下，避免超大 body 先解码再判断（内存放大 ~0.75x）
+                if len(data) > 3_000_000:
+                    return {"ok": False, "msg": "图片超过 2MB 限制"}
                 b64 = data.split(",", 1)[1] if "," in data else ""
                 raw = base64.b64decode(b64)
                 if len(raw) > 2_000_000:
                     return {"ok": False, "msg": "图片超过 2MB 限制"}
                 (self._data_dir / "bg_custom.jpg").write_bytes(raw)
+                self._custom_bg_cache = None
                 return {"ok": True, "msg": "背景已同步"}
             (self._data_dir / "bg_custom.jpg").unlink(missing_ok=True)
+            self._custom_bg_cache = None
             return {"ok": True, "msg": "背景已清除"}
         except Exception as e:
             logger.warning(f"[token_stats] 背景同步失败: {e}")
@@ -4172,7 +5185,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 v = s.get(k)
                 if v not in (None, ""):
                     try:
-                        item[k] = float(v)
+                        item[k] = max(0.0, float(v))
                     except (TypeError, ValueError):
                         pass
             if s.get("refresh_time"):
@@ -4403,7 +5416,336 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
     @register.api(method="GET", path="/pricing", auth=True)
     async def api_pricing(self):
         return {"rules": self.rules,
-                "peak_profiles": [{"name": p["name"], "windows": [list(w) for w in p["windows"]]} for p in _PEAK_PROFILES]}
+                "peak_profiles": [{"name": p["name"], "windows": [list(w) for w in p["windows"]],
+                                   **({"weekend_peak": True} if p.get("weekend_peak") else {})}
+                                  for p in _PEAK_PROFILES]}
+
+    # ── 价格目录同步（models.dev —— Magpie 的目录同样来自这里）──────────
+    #
+    # 目的：价格不再完全依赖用户手填。models.dev 是社区维护的模型目录
+    # （Magpie 的 internal/catalog 也读它），带 input / output / cache_read
+    # 的「USD / 百万 tokens」报价。我们把它归一成自己的规则格式：
+    #   miss_* = input   hit_* = cache_read   out_* = output
+    #   币种按 pricing_fx_usd_cny 折算成 CNY（保持现有 UI/显示逻辑不变）
+    # 只增删带 _sync="models.dev" 标记的规则，用户手写规则一条都不动。
+
+    def _rules_are_legacy_defaults(self, rules: list) -> bool:
+        """规则是否**恰好**是旧的 DeepSeek 两条默认值（字段逐个比对）。"""
+        if not isinstance(rules, list) or len(rules) != len(LEGACY_DEFAULT_RULES):
+            return False
+        keys = ("name", "model_match", "currency", "peak_enabled",
+                "hit_peak", "hit_off", "miss_peak", "miss_off", "out_peak", "out_off")
+        allowed = set(keys)
+        for got, want in zip(rules, LEGACY_DEFAULT_RULES):
+            if not isinstance(got, dict):
+                return False
+            # 只要多出任何字段（enabled/unit/url_match/_sync/peak_profile…）
+            # 就说明用户动过这条规则 ⇒ 不删。
+            if set(got) - allowed:
+                return False
+            for k in keys:
+                a, b = got.get(k), want.get(k)
+                if isinstance(b, float):
+                    try:
+                        if abs(float(a) - b) > 1e-9:
+                            return False
+                    except (TypeError, ValueError):
+                        return False
+                elif a != b:
+                    return False
+        return True
+
+    async def _migrate_legacy_pricing_rules(self) -> None:
+        """一次性删除不准确的 DeepSeek 默认规则（只删原封不动的）。"""
+        marker = self._data_dir / "pricing_migrated_v16.json"
+        try:
+            if marker.exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            rules = self.rules or []
+            if not self._rules_are_legacy_defaults(rules):
+                # 用户改过/删过 —— 什么都不做，但打上标记不再检查
+                marker.write_text(json.dumps({"removed": 0, "at": int(time.time())}),
+                                  encoding="utf-8")
+                return
+            pm = self.ctx.plugin_mgr
+            if pm is None:
+                return
+            cfg = pm.get_plugin_config(PLUGIN_ID)
+            sec = dict(cfg.get("section_pricing") or {})
+            sec["rules"] = []
+            cfg["section_pricing"] = sec
+            marker.write_text(json.dumps({"removed": len(rules), "at": int(time.time())}),
+                              encoding="utf-8")
+            await pm.update_plugin_config(PLUGIN_ID, cfg)
+            logger.info("[token_stats] 已移除内置的旧 DeepSeek 默认价（改为 models.dev 同步）")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[token_stats] 旧默认价迁移失败（忽略）: {e}")
+
+    def _pricing_load_state(self) -> None:
+        try:
+            if self._pricing_cache_path and self._pricing_cache_path.exists():
+                d = json.loads(self._pricing_cache_path.read_text(encoding="utf-8"))
+                if isinstance(d, dict):
+                    self._pricing_state = d
+        except Exception:  # noqa: BLE001
+            self._pricing_state = {}
+
+    def _pricing_save_state(self, state: dict) -> None:
+        self._pricing_state = dict(state)
+        try:
+            if self._pricing_cache_path:
+                tmp = self._pricing_cache_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(self._pricing_cache_path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _used_model_names(self) -> set[str]:
+        """历史里出现过的模型名（用于"只同步我在用的模型"）。"""
+        names = set()
+        try:
+            for ds in (self._days or {}).values():
+                for key in (ds.get("aggs") or {}):
+                    name = str(key).split("\u001f")[0].strip()
+                    if name:
+                        names.add(name)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            last = str((self._last_round or {}).get("m") or "").strip()
+            if last:
+                names.add(last)
+        except Exception:  # noqa: BLE001
+            pass
+        return names
+
+    async def _pricing_fetch(self) -> tuple[dict, str]:
+        """拉 models.dev 目录 → ({model_id: price}, 错误信息)。
+
+        失败时回落到本地缓存（上次成功的结果），保证离线也能预览/应用。
+        """
+        if not _HAS_AIOHTTP:
+            return self._pricing_state.get("catalog") or {}, "aiohttp 不可用"
+        err = ""
+        try:
+            timeout = aiohttp.ClientTimeout(total=30)
+            headers = {"User-Agent": BG_UA, "Accept": "application/json"}
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+                async with sess.get(self.pricing_sync_url, proxy=_bg_proxy_url()) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    raw = await resp.read()
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise RuntimeError("目录格式异常")
+            catalog = {}
+            prefer = self.pricing_sync_providers
+            providers = data
+            catalog = _catalog_from_providers(providers, prefer)
+            return catalog, ""
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"
+            cached = (self._pricing_state or {}).get("catalog") or {}
+            return (cached if isinstance(cached, dict) else {}), err
+
+    def _pricing_rule_for(self, item: dict) -> dict:
+        """目录条目 → 我们的规则（沿用同名规则原有的峰谷倍率/方案）。"""
+        fx = self.pricing_fx
+        base_in = round(float(item.get("input") or 0) * fx, 4)
+        base_out = round(float(item.get("output") or 0) * fx, 4)
+        base_hit = round(float(item.get("cache_read") or 0) * fx, 4)
+        rule = {
+            "name": f"{item.get('name') or item['id']}（models.dev）",
+            "model_match": item["id"],
+            "currency": "CNY",
+            "peak_enabled": False,
+            "hit_off": base_hit, "hit_peak": base_hit,
+            "miss_off": base_in, "miss_peak": base_in,
+            "out_off": base_out, "out_peak": base_out,
+            "_sync": "models.dev",
+            "_provider": item.get("provider", ""),
+        }
+        # 继承同名规则的峰谷结构：只搬"倍率/方案"，价格用新值
+        old = None
+        for r in self.rules or []:
+            if str(r.get("model_match") or "").strip().lower() == item["id"].lower():
+                old = r
+                break
+        if old and old.get("peak_enabled"):
+            def ratio(k_peak, k_off, fallback=1.0):
+                try:
+                    off = float(old.get(k_off) or 0)
+                    pk = float(old.get(k_peak) or 0)
+                    return (pk / off) if off else fallback
+                except (TypeError, ValueError):
+                    return fallback
+            rule["peak_enabled"] = True
+            if old.get("peak_profile"):
+                rule["peak_profile"] = old["peak_profile"]
+            rule["miss_peak"] = round(base_in * ratio("miss_peak", "miss_off"), 4)
+            rule["hit_peak"] = round(base_hit * ratio("hit_peak", "hit_off"), 4)
+            rule["out_peak"] = round(base_out * ratio("out_peak", "out_off"), 4)
+        return rule
+
+    async def _pricing_plan(self, limit: int = 12) -> dict:
+        """生成预览：目录里有、但我们还没有（或价格不同）的模型。"""
+        # used 模式且还没有任何用量 ⇒ 不必下载 7MB 目录（启动初期/全新安装）
+        if self.pricing_sync_scope == "used" and not self._used_model_names():
+            return {"ok": True, "err": "", "fetched_at": int(time.time()),
+                    "providers": 0, "models": 0, "new": 0, "update": 0,
+                    "preview": [], "fx": self.pricing_fx, "cached": False,
+                    "last_applied": (self._pricing_state or {}).get("applied_at", 0),
+                    "hint": "还没有用量记录，先聊几句再同步；或把同步范围改成 all。",
+                    "catalog": {}}
+        catalog, err = await self._pricing_fetch()
+        # 只保留"我在用的模型"：默认 used 模式，避免把 3700+ 条目录全灌进规则
+        # （规则匹配是线性扫描，规则表膨胀会拖慢历史费用重算）
+        if catalog and self.pricing_sync_scope == "used":
+            used = {u.lower() for u in self._used_model_names()}
+            if used:
+                def _hit(mid_l: str) -> bool:
+                    return any(mid_l == u or mid_l in u or u in mid_l for u in used)
+                catalog = {mid: it for mid, it in catalog.items() if _hit(mid.lower())}
+        if catalog and len(catalog) > self.pricing_sync_max:
+            catalog = dict(sorted(catalog.items())[: self.pricing_sync_max])
+        have_sync = {str(r.get("model_match") or "").lower(): r for r in (self.rules or [])
+                     if r.get("_sync") == "models.dev"}
+        items, new_cnt, upd_cnt = [], 0, 0
+        for mid, item in sorted(catalog.items()):
+            rule = self._pricing_rule_for(item)
+            old = have_sync.get(mid.lower())
+            if old is None:
+                action = "new"
+                new_cnt += 1
+            elif (abs(float(old.get("miss_off") or 0) - rule["miss_off"]) > 1e-6
+                  or abs(float(old.get("out_off") or 0) - rule["out_off"]) > 1e-6
+                  or abs(float(old.get("hit_off") or 0) - rule["hit_off"]) > 1e-6):
+                action = "update"
+                upd_cnt += 1
+            else:
+                continue
+            if len(items) < limit:
+                items.append({"model": mid, "name": item.get("name"), "provider": item.get("provider"),
+                              "input": item.get("input"), "output": item.get("output"),
+                              "cache_read": item.get("cache_read"), "action": action})
+        return {
+            "ok": not err, "err": err, "fetched_at": int(time.time()),
+            "providers": len({i["provider"] for i in catalog.values()}),
+            "models": len(catalog), "new": new_cnt, "update": upd_cnt,
+            "preview": items, "fx": self.pricing_fx,
+            "cached": bool((self._pricing_state or {}).get("catalog")),
+            "last_applied": (self._pricing_state or {}).get("applied_at", 0),
+            "catalog": catalog,
+        }
+
+    async def _pricing_apply(self, only: list | None = None) -> dict:
+        """把目录写进规则（只动 _sync 规则），然后热重载。返回统计。"""
+        plan = await self._pricing_plan(limit=0)
+        catalog = plan.get("catalog") or {}
+        if not catalog:
+            return {"ok": False, "msg": plan.get("err") or "目录为空"}
+        only_set = {str(x).lower() for x in (only or []) if str(x).strip()}
+        # 自动同步时"价格没变"就别写配置（写 = 热重载插件，没必要打扰）
+        if not only_set and not plan.get("new") and not plan.get("update"):
+            state = dict(self._pricing_state or {})
+            state.update({"applied_at": int(time.time()), "catalog": catalog})
+            self._pricing_save_state(state)
+            return {"ok": True, "applied": 0, "unchanged": True, "total": len(self.rules or [])}
+        synced = []
+        for mid, item in catalog.items():
+            if only_set and mid.lower() not in only_set:
+                continue
+            synced.append(self._pricing_rule_for(item))
+        synced_mids = {str(r.get("model_match") or "").lower() for r in synced}
+        keep = []
+        for r in (self.rules or []):
+            if r.get("_sync") != "models.dev":
+                keep.append(r)
+                continue
+            mid = str(r.get("model_match") or "").lower()
+            # 只应用指定模型时：没被选中的同步规则原样保留；
+            # 被选中但目录里没返回（被范围过滤/截断）的也保留，绝不静默删规则。
+            if only_set and (mid not in only_set or mid not in synced_mids):
+                keep.append(r)
+        new_rules = keep + synced
+        try:
+            pm = self.ctx.plugin_mgr
+            if pm is None:
+                return {"ok": False, "msg": "plugin_mgr 不可用"}
+            cfg = pm.get_plugin_config(PLUGIN_ID)
+            sec = dict(cfg.get("section_pricing") or {})
+            sec["rules"] = new_rules
+            cfg["section_pricing"] = sec
+            state = dict(self._pricing_state or {})
+            state.update({"applied_at": int(time.time()), "catalog": catalog})
+            self._pricing_save_state(state)
+            await pm.update_plugin_config(PLUGIN_ID, cfg)
+            return {"ok": True, "applied": len(synced), "total": len(new_rules)}
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[token_stats] 应用价格目录失败: {e}")
+            return {"ok": False, "msg": f"保存失败: {e}"}
+
+    async def _pricing_sync_auto(self) -> None:
+        """后台循环：到期检查目录；auto 模式只在**价格真有变化**时写配置。
+
+        10 分钟一跳（纯内存判断，几乎零开销），实际拉取按 pricing_sync_hours 节流。
+        任何异常都吞掉重试——价格同步永远不能影响主流程。
+        """
+        try:
+            await asyncio.sleep(5)      # 让启动流程先走完
+            while True:
+                try:
+                    _st = self._pricing_state or {}
+                    last = max(int(_st.get("applied_at") or 0),
+                               int(_st.get("fetched_at") or 0))
+                    due = (time.time() - last) >= self.pricing_sync_hours * 3600
+                    if due:
+                        if self.pricing_sync_mode == "auto":
+                            r = await self._pricing_apply()
+                            if r.get("ok") and not r.get("unchanged"):
+                                logger.info(
+                                    f"[token_stats] 价格目录已更新：{r.get('applied')} 条"
+                                    f"（共 {r.get('total')} 条规则）"
+                                )
+                        else:
+                            plan = await self._pricing_plan(limit=0)
+                            catalog = plan.get("catalog") or {}
+                            if catalog:
+                                state = dict(self._pricing_state or {})
+                                state["catalog"] = catalog
+                                state["fetched_at"] = int(time.time())
+                                self._pricing_save_state(state)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"[token_stats] 价格目录后台同步失败（稍后重试）: {e}")
+                await asyncio.sleep(600)
+        except asyncio.CancelledError:
+            raise
+
+    @register.api(method="GET", path="/pricing-sync", auth=True)
+    async def api_pricing_sync_preview(self):
+        """价格目录预览：models.dev 上有、与我们规则的差异（不写任何东西）。"""
+        plan = await self._pricing_plan()
+        plan.pop("catalog", None)
+        return plan
+
+    @register.api(method="POST", path="/pricing-sync", auth=True)
+    async def api_pricing_sync_apply(self, request: Request):
+        """应用价格目录。body: {"models": ["id", ...]} 可选（只应用这些）。"""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        only = body.get("models") if isinstance(body, dict) else None
+        if only is not None and not isinstance(only, list):
+            only = None
+        return await self._pricing_apply(only)
 
     @register.api(method="POST", path="/pricing-config", auth=True)
     async def api_pricing_config(self, request: Request):
@@ -4431,6 +5773,12 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     item[k] = str(v).strip()
             if "unit" in r and r.get("unit") is not None:
                 item["unit"] = str(r.get("unit") or "").strip()
+            # 系统标记：UI 编辑器不展示，但保存时要原样带回去，
+            # 否则"编辑过的同步规则"会失去来源标记，下次同步会再生成一条同名规则。
+            if r.get("_sync") == "models.dev":
+                item["_sync"] = "models.dev"
+                if r.get("_provider"):
+                    item["_provider"] = str(r.get("_provider"))[:64]
             for k in ("hit_peak", "hit_off", "miss_peak", "miss_off", "out_peak", "out_off"):
                 v = r.get(k)
                 if v not in (None, ""):
@@ -4519,7 +5867,10 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 if sh * 60 + sm < eh * 60 + em:
                     cleaned_w.append([f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}"])
             if cleaned_w:
-                cleaned.append({"name": name, "windows": cleaned_w})
+                item = {"name": name, "windows": cleaned_w}
+                if p.get("weekend_peak"):
+                    item["weekend_peak"] = True
+                cleaned.append(item)
         if not cleaned:
             return {"ok": False, "msg": "方案格式错误：需为 [{'name':'方案名','windows':[['09:00','12:00'],...]}] 且结束晚于开始"}
         # 删除引用校验：被计价规则引用的方案不允许删（裸调 API 也拦）
@@ -4546,11 +5897,209 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
 
     # ── WebUI 侧边栏页面 ──
 
-    @register.page("/stats", auth=True, menu=PageMenu(label={"zh": "Token 用量"}, icon="DataLine"))
+    # ── 首页概览小组件（WebUI /overview，宽卡）──────────────────
+    @register.widget(label={"zh": "Token 用量"}, color="blue", order=60, size="wide")
+    def widget_home(self) -> str:
+        """首页卡片：随机背景铺满整块 + 今日/近 7 天指标 + 双序列迷你图。
+
+        框架每个 /api/overview 请求都会**同步**调用一次 ⇒ 这里只读内存聚合，
+        不做网络/磁盘 IO（背景图与缩略图都交给浏览器异步加载）。
+        """
+        try:
+            if not self.enable_home_widget:
+                return ""
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+            d7 = (now - timedelta(days=6)).strftime("%Y-%m-%d")
+
+            t = self._range_agg(today, today)
+            y = self._range_agg(yday, yday)
+            w = self._range_agg(d7, today)
+            sess = self._sess
+
+            def rate_of(b):
+                return (b["c"] / b["i"]) if b.get("i") else None
+
+            hit, yhit = rate_of(t), rate_of(y)
+            hit_txt = f"{hit * 100:.1f}%" if hit is not None else "—"
+            if hit is not None and yhit is not None:
+                delta = (hit - yhit) * 100
+                trend = (f'<span style="font-size:11px;margin-left:5px;color:'
+                         f'{"#86efac" if delta >= 0 else "#fca5a5"}">'
+                         f'{"+" if delta >= 0 else ""}{delta:.1f}pt</span>')
+            else:
+                trend = ""
+
+            # 今日费用 / 余额（都用内存里已有的聚合与状态，零 IO）
+            try:
+                units, _m = self._aggs_cost_units((self._days.get(today) or {}).get("aggs") or {})
+                cost_txt = ""
+                for _k, _amt in (units or {}).items():
+                    _unit = str(_k).partition("|")[2]
+                    cost_txt = (f"{_unit} {_amt:,.2f}".strip() if _unit else f"{_amt:,.2f}")
+                    break
+            except Exception:  # noqa: BLE001
+                cost_txt = ""
+            bal_txt = ""
+            try:
+                for src in (self.balance_sources or []):
+                    if not src.get("enabled", True):
+                        continue
+                    st = self._resolve_balance_state(src)
+                    if st and st.get("ok"):
+                        unit = self._src_unit(src)
+                        bal_txt = f'{st["balance"]:.2f} {unit}'.strip()
+                        break
+            except Exception:  # noqa: BLE001
+                bal_txt = ""
+
+            try:
+                channel, model_name, _ = self._resolve_channel_model()
+            except Exception:  # noqa: BLE001
+                channel, model_name = "", ""
+
+            # ── 7 天双序列图：柱 = 每日 tokens，折线 = 缓存命中率 ──
+            rows = []
+            for i in range(6, -1, -1):
+                d = now - timedelta(days=i)
+                k = d.strftime("%Y-%m-%d")
+                ds = self._days.get(k) or {}
+                dv = int(ds.get("v", 0) or 0)
+                di = int(ds.get("i", 0) or 0)
+                dc = int(ds.get("c", 0) or 0)
+                rows.append({"label": d.strftime("%m-%d"), "v": dv,
+                             "hit": (dc / di) if di else None})
+            mx = max([r["v"] for r in rows] + [1])
+            slot, base_y, plot_h = 46, 66, 52
+            bars_svg, line_pts, dots_svg, labels = [], [], [], []
+            for i, r in enumerate(rows):
+                cx = i * slot + slot // 2
+                bh = max(4, int(r["v"] / mx * plot_h))
+                if i == len(rows) - 1:
+                    color = "#bae6fd"          # 今天：更亮一档
+                else:
+                    color = "#7dd3fc" if r["v"] else "rgba(226,240,255,.20)"
+                bars_svg.append(
+                    f'<rect x="{cx - 11}" y="{base_y - bh}" width="22" height="{bh}" '
+                    f'rx="4" fill="{color}"></rect>'
+                )
+                if r["hit"] is not None:
+                    py = base_y - int(max(0.0, min(1.0, r["hit"])) * plot_h)
+                    line_pts.append(f"{cx},{py}")
+                    dots_svg.append(
+                        f'<circle cx="{cx}" cy="{py}" r="2.2" fill="#0f172a" '
+                        f'stroke="#c4b5fd" stroke-width="1.6"></circle>'
+                    )
+                labels.append(
+                    f'<text x="{cx}" y="86" text-anchor="middle" font-size="9" '
+                    f'fill="rgba(226,240,255,.55)">{r["label"]}</text>'
+                )
+            line_svg = (
+                f'<polyline points="{" ".join(line_pts)}" fill="none" stroke="#c4b5fd" '
+                'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></polyline>'
+                if len(line_pts) >= 2 else ""
+            )
+            svg_w = slot * 7
+            chart = (
+                f'<svg width="{svg_w}" height="92" viewBox="0 0 {svg_w} 92" '
+                'style="display:block;overflow:visible">'
+                + "".join(bars_svg) + line_svg + "".join(dots_svg) + "".join(labels)
+                + '</svg>'
+            )
+            legend = (
+                '<div style="display:flex;gap:14px;font-size:10.5px;'
+                'color:rgba(226,240,255,.62);margin-top:2px">'
+                '<span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;'
+                'background:#7dd3fc;margin-right:4px"></i>每日 tokens</span>'
+                '<span><i style="display:inline-block;width:11px;height:2px;background:#c4b5fd;'
+                'margin-right:4px;vertical-align:2px"></i>缓存命中率</span>'
+                '</div>'
+            )
+
+            def kpi(label, value, color="#e6f6ff", extra="", first=False, small=False):
+                border = "" if first else "border-left:1px solid rgba(226,240,255,.14);"
+                size = "14px" if small else "17px"
+                return (
+                    f'<div style="padding:1px 18px 1px {("0" if first else "16px")};{border}">'
+                    f'<div style="font-size:10.5px;letter-spacing:.02em;color:rgba(226,240,255,.55);'
+                    f'white-space:nowrap">{label}</div>'
+                    f'<div style="font-size:{size};font-weight:600;color:{color};line-height:1.3;'
+                    f'white-space:nowrap">{value}{extra}</div></div>'
+                )
+
+            meta_bits = []
+            if model_name:
+                meta_bits.append(f"模型 {html.escape(str(model_name))}")
+            if channel:
+                meta_bits.append(f"渠道 {html.escape(str(channel))}")
+            meta_bits.append(f'本次 {_fmt4(sess["v"])} tokens')
+            if t["e"]:
+                meta_bits.append(
+                    f'<span style="color:#fca5a5">今日出错 {t["e"]}</span>'
+                )
+            meta = " · ".join(meta_bits)
+
+            ts = int(time.time() // 60)   # 每分钟换一张，避免每次刷新都跳
+            r18_q = "&r18=1" if (self.bg_r18_enabled and self.home_widget_r18) else ""
+            bg = (f"/api/plugin/{PLUGIN_ID}/bg-random?o=land&n=0&t={ts}{r18_q}"
+                  "&redirect=1")
+
+            return (
+                '<div style="position:relative;margin:-1rem -1.5rem -1.5rem;border-radius:8px;'
+                'overflow:hidden;min-height:196px;display:flex">'
+                f'<img src="{bg}" alt="" loading="lazy" '
+                'onerror="this.style.display=\'none\'" '
+                'style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block">'
+                '<div style="position:absolute;inset:0;background:linear-gradient('
+                '100deg,rgba(15,23,42,.94) 0%,rgba(15,23,42,.84) 46%,'
+                'rgba(15,23,42,.66) 76%,rgba(15,23,42,.44) 100%)"></div>'
+                '<div style="position:relative;width:100%;padding:18px 26px 16px;display:flex;'
+                'align-items:center;gap:26px;flex-wrap:wrap">'
+
+                # ① 今日大数
+                '<div style="min-width:184px">'
+                '<div style="display:flex;align-items:baseline;gap:9px">'
+                '<span style="font-size:34px;font-weight:700;line-height:1;color:#eaf7ff;'
+                'letter-spacing:-.5px">'
+                f'{_fmt4(t["v"])}</span>'
+                '<span style="font-size:12px;color:rgba(226,240,255,.66)">tokens · 今日</span>'
+                '</div>'
+                '<div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-top:8px;'
+                'color:rgba(226,240,255,.72)">'
+                f'<span>输入 {_fmt4(t["i"])}</span>'
+                f'<span>输出 {_fmt4(t["o"])}</span>'
+                f'<span>缓存 {_fmt4(t["c"])}</span>'
+                f'<span>{t["r"]} 轮</span>'
+                '</div>'
+                f'<div style="margin-top:10px;font-size:10.5px;color:rgba(226,240,255,.5)">'
+                f'{meta}</div>'
+                '</div>'
+
+                # ② 7 天双序列图
+                '<div style="margin-left:2px">' + chart + legend + '</div>'
+                '<span style="flex:1;min-width:12px"></span>'
+
+                # ③ 右侧 KPI 竖排
+                '<div style="display:flex;align-items:center;flex-wrap:wrap;row-gap:8px;'
+                'background:rgba(15,23,42,.42);border:1px solid rgba(226,240,255,.10);'
+                'border-radius:10px;padding:8px 6px">'
+                + kpi("缓存命中率", hit_txt, "#c4b5fd", trend, first=True)
+                + (kpi("今日费用", cost_txt, "#fcd34d") if cost_txt else "")
+                + (kpi("近 7 天 tokens", _fmt4(w["v"]), "#e6f6ff", small=True) if w["v"] else "")
+                + (kpi("余额", bal_txt, "#86efac", small=True) if bal_txt else "")
+                + '</div>'
+                '</div>'
+                '</div>'
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @register.page("/stats", auth=True, menu=PageMenu(label={"zh": "Token 用量"}, icon="assets/menu.svg"))
     def page_stats(self):
         return PluginPage.from_html(_DASHBOARD_HTML)
 
-    @register.page("/stats-widget", auth=True, menu=PageMenu(label={"zh": "Token 挂件"}, icon="Desktop"))
+    @register.page("/stats-widget", auth=True, menu=PageMenu(label={"zh": "Token 挂件"}, icon="assets/menu-widget.svg"))
     def page_stats_widget(self):
         if not self.enable_widget:
             return PluginPage.from_html(
@@ -4592,9 +6141,19 @@ body::before{content:'';position:fixed;inset:0;background-image:var(--userbg,non
 body.hasbg::before{opacity:1;box-shadow:inset 0 0 0 9999px rgba(11,18,32,.45)}
 #app{position:relative;z-index:1}
 @media (prefers-reduced-motion: reduce){body::before{transition:none!important}}
-#skinBtn,#bgBtn{position:fixed;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:rgba(30,41,59,.7);color:var(--dim);cursor:pointer;font-size:16px;z-index:999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)}
+#skinBtn,#bgBtn,#r18Btn,#dlBtn{position:fixed;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:rgba(30,41,59,.7);color:var(--dim);cursor:pointer;z-index:999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);transition:color .15s,border-color .15s,background .15s}
 #bgBtn{right:56px}
-#skinBtn:hover,#bgBtn:hover{color:var(--fg);border-color:var(--acc)}
+#r18Btn{right:98px;display:none}
+#dlBtn{right:140px}
+#skinBtn:hover,#bgBtn:hover,#r18Btn:hover,#dlBtn:hover{color:var(--fg);border-color:var(--acc)}
+#skinBtn.on{color:var(--acc);border-color:rgba(56,189,248,.55)}
+#r18Btn.on{color:var(--warn);border-color:rgba(251,191,36,.55);background:rgba(251,191,36,.12)}
+.ico{width:17px;height:17px;display:block;pointer-events:none}
+.ico-off{display:none}
+#skinBtn.off .ico-on{display:none}
+#skinBtn.off .ico-off{display:block}
+#skinBtn.off{color:var(--dim)}
+.ti{width:11px;height:11px;display:inline-block;vertical-align:-1px;margin:0 1px}
 .sw{position:relative;display:inline-block;width:34px;height:18px;vertical-align:middle;cursor:pointer}
 .sw input{opacity:0;width:0;height:0}
 .sw i{position:absolute;inset:0;background:#334155;border-radius:999px;transition:.2s}
@@ -4669,11 +6228,24 @@ tr.cur td{background:rgba(52,211,153,.07)}
 </style>
 </head>
 <body>
-<button id="skinBtn" title="随机背景开关">👕</button>
-<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除">🖼</button>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<symbol id="i-spark" viewBox="0 0 24 24"><path d="M11.4 3.3l1.55 4.05 4.05 1.55-4.05 1.55L11.4 14.5 9.85 10.45 5.8 8.9l4.05-1.55z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M18.1 14.4l.85 2.05 2.05.85-2.05.85-.85 2.05-.85-2.05-2.05-.85 2.05-.85z" fill="currentColor"/></symbol>
+<symbol id="i-slash" viewBox="0 0 24 24"><path d="M5.2 18.8L18.8 5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="i-image" viewBox="0 0 24 24"><rect x="3.4" y="4.8" width="17.2" height="14.4" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8.7" cy="9.7" r="1.45" fill="currentColor"/><path d="M4.6 17.3l4.5-4.2 3.1 2.85 3.3-3.55 4.1 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-18" viewBox="0 0 24 24"><rect x="2.8" y="5.8" width="18.4" height="12.4" rx="3.6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="12" y="15.2" text-anchor="middle" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="7.6" font-weight="700" fill="currentColor" letter-spacing=".2">18+</text></symbol>
+<symbol id="i-cam" viewBox="0 0 24 24"><path d="M4 8.6h3.1l1.4-2.1h7l1.4 2.1H20v9.6H4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="13.2" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+<symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 3.6v10.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M7.8 9.9L12 14.1l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.6 16.4v2.2a1.8 1.8 0 0 0 1.8 1.8h11.2a1.8 1.8 0 0 0 1.8-1.8v-2.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="M9.2 3.9h5.6l-.75 4.9 3.15 2.45-.55 1.5H13v6.1l-1 1.5-1-1.5v-6.1H6.35l-.55-1.5L8.95 8.8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+<symbol id="i-pop" viewBox="0 0 24 24"><rect x="3.4" y="7.4" width="11.4" height="11.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.4 3.8h9.8v9.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.2 3.8l-7.4 7.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+</defs></svg>
+<button id="dlBtn" title="下载当前背景图"><svg class="ico"><use href="#i-dl"/></svg></button>
+<button id="r18Btn" title="R18 图源：关（点击开启）"><svg class="ico"><use href="#i-18"/></svg></button>
+<button id="skinBtn" title="随机背景：开（点击关闭）"><svg class="ico ico-on"><use href="#i-spark"/></svg><svg class="ico ico-off"><use href="#i-spark"/><use href="#i-slash"/></svg></button>
+<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除"><svg class="ico"><use href="#i-image"/></svg></button>
 <div id="app">
 <h1><span class="dot" id="dot"></span>Token 用量统计</h1>
 <div class="sub" id="sub">加载中…</div>
+<div class="sub" id="updAt" style="opacity:.65;font-size:11px;margin-top:2px"></div>
 <div class="tabs">
   <div class="tab on" data-p="ov">概览</div>
   <div class="tab" data-p="trend">时间趋势</div>
@@ -4751,6 +6323,7 @@ tr.cur td{background:rgba(52,211,153,.07)}
   <div class="box">
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
       <button class="btn" id="priceAdd">＋ 添加规则</button>
+      <button class="btn" id="priceSync">同步价格目录</button>
       <span style="color:var(--dim);font-size:12px" id="priceInfo"></span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:8px 12px">
@@ -4758,11 +6331,14 @@ tr.cur td{background:rgba(52,211,153,.07)}
       <select id="peakProfileSel" style="width:200px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px"></select>
       <input id="peakProfileName" style="width:130px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px" placeholder="方案名">
       <input id="peakWindows" style="width:240px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px" placeholder="09:00-12:00,14:00-18:00">
+      <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--dim);cursor:pointer">
+        <input type="checkbox" id="peakWeekend" style="accent-color:var(--acc)">周末也算峰段</label>
       <button class="btn" id="peakWindowsSave">保存方案</button>
       <button class="btn" id="peakProfileAdd">＋ 新建</button>
       <button class="btn" id="peakProfileDel">删除</button>
       <span style="color:var(--dim);font-size:11px">每条计价规则可选自己的峰谷方案；格式 开始-结束，逗号分隔多段</span>
     </div>
+    <div id="priceSyncPanel" style="display:none;margin-bottom:12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--inset);font-size:12px"></div>
     <div id="priceBody"></div>
   </div>
 </div>
@@ -4927,11 +6503,11 @@ async function loadOv(){
   try{
     await _loadOvInner();
     const t = new Date();
-    $('#updAt').textContent = '上次更新 '+String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0')+':'+String(t.getSeconds()).padStart(2,'0');
+    const ua = $('#updAt');
+    if(ua) ua.textContent = '上次更新 '+String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0')+':'+String(t.getSeconds()).padStart(2,'0');
   }catch(e){
-    $('#dot').style.background = 'var(--err)';
-    $('#dot').style.boxShadow = '0 0 8px var(--err)';
-    $('#updAt').textContent = '更新失败';
+    if($('#dot')){ $('#dot').style.background = 'var(--err)'; $('#dot').style.boxShadow = '0 0 8px var(--err)'; }
+    const ua = $('#updAt'); if(ua) ua.textContent = '更新失败';
   }
 }
 async function _loadOvInner(){
@@ -5232,11 +6808,12 @@ async function loadPrice(){
   sel.value = peakProfileIdx;
   $('#peakProfileName').value = peakProfiles[peakProfileIdx].name;
   $('#peakWindows').value = peakProfiles[peakProfileIdx].windows.map(x=>x[0]+'-'+x[1]).join(',');
+  $('#peakWeekend').checked = !!peakProfiles[peakProfileIdx].weekend_peak;
   $('#priceBody').innerHTML = priceRules.length ? '<table><thead><tr><th>启用</th><th>名称</th><th>币种</th><th>单位</th><th>URL 匹配</th><th>模型匹配</th><th>渠道匹配</th><th>峰谷方案</th><th>缓存命中(峰/谷)</th><th>未命中(峰/谷)</th><th>输出(峰/谷)</th><th style="width:110px">操作</th></tr></thead><tbody>'+
     priceRules.map((r,i)=>'<tr'+(r.enabled===false?' style="opacity:.55"':'')+'><td><label class="sw"><input type="checkbox" '+(r.enabled!==false?'checked':'')+' onchange="priceToggle('+i+',this.checked)"><i></i></label></td><td>'+esc(r.name||'')+'</td><td>'+(r.currency==='积分'?'积分':'¥元')+'</td><td>'+esc(r.unit!==undefined?r.unit:(r.currency==='积分'?'积分':'¥'))+'</td><td>'+esc(r.url_match||'')+'</td><td>'+esc(r.model_match||'')+'</td><td>'+esc(r.channel_match||'')+'</td>'+
-    '<td>'+(r.peak_enabled===false?'恒谷':esc(r.peak_profile||'默认工作日'))+'</td><td>'+r.hit_peak+' / '+r.hit_off+'</td><td>'+r.miss_peak+' / '+r.miss_off+'</td><td>'+r.out_peak+' / '+r.out_off+'</td>'+
+    '<td>'+(r.peak_enabled===false?'恒谷':esc(r.peak_profile||'默认工作日'))+'</td>'+ '<td>'+(r.hit_peak ?? r.hit_off ?? '—')+' / '+(r.hit_off ?? r.hit_peak ?? '—')+'</td>'+ '<td>'+(r.miss_peak ?? r.miss_off ?? '—')+' / '+(r.miss_off ?? r.miss_peak ?? '—')+'</td>'+ '<td>'+(r.out_peak ?? r.out_off ?? '—')+' / '+(r.out_off ?? r.out_peak ?? '—')+'</td>'+
     '<td><button class="btn" onclick="priceEditOpen('+i+')">编辑</button> <button class="btn" onclick="priceDel('+i+',this)">删除</button></td></tr>').join('')+'</tbody></table>'+
-    '<div class="note">匹配加权 URL=4 分、模型=2 分、渠道名=1 分取最高；价格单位 元（或积分）/百万 tokens；每条规则可选自己的峰谷方案（上方方案库管理）。双币种分别累计，不与 ¥ 混算。改价/改方案后全历史费用即时重算。</div>'
+    '<div class="note">匹配加权 URL=4 分、渠道名=3 分、模型=2 分（可叠加，取最高）；价格单位 元（或积分）/百万 tokens；每条规则可选自己的峰谷方案（上方方案库管理）。双币种分别累计，不与 ¥ 混算。改价/改方案后全历史费用即时重算。</div>'
     : '<div class="note">暂无价格规则，费用显示「—」。点「＋ 添加规则」配置第一条。</div>';
 }
 const PRICE_FIELDS = [
@@ -5262,7 +6839,7 @@ function priceEditOpen(i){
   const r = (i>=0 && priceRules[i]) ? priceRules[i] : {name:'',currency:'CNY',peak_enabled:true};
   const pe = r.peak_enabled !== undefined ? r.peak_enabled : true; // 旧规则无该字段按启用处理
   $('#priceEditTitle').textContent = i>=0 ? '编辑价格规则' : '添加价格规则';
-  let html = priceFieldHtml(['name','规则名称',r.name||'']);
+  let html = priceFieldHtml(PRICE_FIELDS[0]);
   html += '<div style="margin-bottom:10px"><label style="display:block;font-size:12px;color:var(--dim);margin-bottom:4px">峰谷价</label><select id="pf_peak_enabled" style="width:100%;background:var(--inset);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:7px 10px;font-size:13px">'+
     '<option value="1"'+(pe?' selected':'')+'>启用峰谷价</option>'+
     '<option value="0"'+(pe?'':' selected')+'>不启用（全天按谷价）</option></select></div>';
@@ -5294,7 +6871,15 @@ function priceEditOpen(i){
       else if(f[0]==='url_match'||f[0]==='model_match'||f[0]==='channel_match') item[f[0]] = v;
       else { const n = parseFloat(v); if(!isNaN(n)) item[f[0]] = n; }
     });
-    if(priceEditIdx>=0 && priceRules[priceEditIdx]) priceRules[priceEditIdx] = item;
+    if(priceEditIdx>=0 && priceRules[priceEditIdx]){
+      // 保留编辑器不展示的系统标记/状态：来源标记（避免下次同步重复建规则）、
+      // 停用标记（编辑一下就把禁用的规则悄悄启用了，属于事故）。
+      const prev = priceRules[priceEditIdx];
+      if(prev._sync) item._sync = prev._sync;
+      if(prev._provider) item._provider = prev._provider;
+      if(prev.enabled === false) item.enabled = false;
+      priceRules[priceEditIdx] = item;
+    }
     else priceRules.push(item);
     const r2 = await fetch(API+'/pricing-config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({rules:priceRules})}).then(x=>x.json());
     if(r2.ok){ $('#priceEditor').style.display='none'; loadPrice(); loadOv(); }
@@ -5311,6 +6896,55 @@ function priceDel(i, btn){
   });
 }
 $('#priceAdd').onclick = ()=>priceEditOpen(-1);
+
+// 价格目录（models.dev）同步：先预览，再由用户点「应用」
+$('#priceSync').onclick = async ()=>{
+  const btn = $('#priceSync');
+  btn.disabled = true; btn.textContent = '读取中…';
+  let p = null;
+  try{
+    p = await fetch(API+'/pricing-sync', {cache:'no-store'}).then(r=>r.json());
+  }catch(e){ p = null; }
+  btn.disabled = false; btn.textContent = '同步价格目录';
+  const panel = $('#priceSyncPanel');
+  if(!p || !p.ok){
+    panel.style.display = 'block';
+    panel.innerHTML = '<span style="color:var(--err)">读取失败：'+esc((p&&p.err)||'网络错误')+'</span>';
+    return;
+  }
+  if(!p.models){
+    panel.style.display = 'block';
+    panel.innerHTML = '<span style="color:var(--dim)">目录为空（可能网络不通，且本地还没有缓存）。</span>';
+    return;
+  }
+  const rows = (p.preview||[]).map(x=>
+    '<div style="display:flex;gap:10px;padding:3px 0;border-bottom:1px dashed rgba(148,163,184,.18)">'
+    + '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(x.model)+'</span>'
+    + '<span style="color:var(--dim);width:88px;text-align:right">'+esc(x.provider||'')+'</span>'
+    + '<span style="width:120px;text-align:right;font-variant-numeric:tabular-nums">'
+    + '$'+(x.input||0)+' / $'+(x.output||0)+'</span>'
+    + '<span style="width:56px;text-align:right;color:'+(x.action==='new'?'var(--ok)':'var(--warn)')+'">'
+    + (x.action==='new'?'新增':'更新')+'</span></div>').join('');
+  panel.style.display = 'block';
+  panel.innerHTML =
+    '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
+    + '<b>models.dev</b><span style="color:var(--dim)">'+p.models+' 个模型有报价 · 新增 '+p.new+' · 更新 '+p.update
+    + ' · 汇率 ¥'+p.fx+'/$</span>'
+    + '<span style="flex:1"></span>'
+    + '<button class="btn on" id="priceSyncApply">应用</button>'
+    + '<button class="btn" id="priceSyncClose">取消</button></div>'
+    + '<div style="color:var(--dim);margin-bottom:6px">只替换「models.dev」来源的规则，你自己写的规则不受影响。</div>'
+    + rows;
+  $('#priceSyncClose').onclick = ()=>{ panel.style.display='none'; };
+  $('#priceSyncApply').onclick = async ()=>{
+    const b = $('#priceSyncApply'); b.disabled = true; b.textContent = '应用中…';
+    try{
+      const r = await fetch(API+'/pricing-sync', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).then(x=>x.json());
+      if(r.ok){ toast('已应用 '+r.applied+' 条价格规则'); setTimeout(()=>location.reload(), 700); }
+      else { b.disabled=false; b.textContent='应用'; toast('应用失败：'+esc(r.msg||'未知')); }
+    }catch(e){ b.disabled=false; b.textContent='应用'; toast('应用失败：网络错误'); }
+  };
+};
 $('#priceEditClose').onclick = ()=>{ $('#priceEditor').style.display='none'; };
 function parseWindows(raw){
   const parts = raw.split(',').map(s=>s.trim()).filter(Boolean);
@@ -5334,11 +6968,14 @@ $('#peakProfileSel').onchange = ()=>{
   peakProfileIdx = parseInt($('#peakProfileSel').value,10);
   $('#peakProfileName').value = peakProfiles[peakProfileIdx].name;
   $('#peakWindows').value = peakProfiles[peakProfileIdx].windows.map(x=>x[0]+'-'+x[1]).join(',');
+  $('#peakWeekend').checked = !!peakProfiles[peakProfileIdx].weekend_peak;
 };
 $('#peakWindowsSave').onclick = async ()=>{
   const w = parseWindows($('#peakWindows').value);
   if(!w){ dtoast('格式错误：请用 09:00-12:00,14:00-18:00 格式，且结束须晚于开始'); return; }
   peakProfiles[peakProfileIdx].windows = w;
+  if($('#peakWeekend').checked) peakProfiles[peakProfileIdx].weekend_peak = true;
+  else delete peakProfiles[peakProfileIdx].weekend_peak;
   await saveProfiles();
 };
 $('#peakProfileAdd').onclick = ()=>{
@@ -5518,34 +7155,70 @@ document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) loadOv(
 
 loadOv();
 setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
-// 随机背景（默认开，右下角 👕 点击关闭）+ 自定义背景池（🖼 单击选图、双击清除；与挂件共享 localStorage）
+// 随机背景：多图源自动降级（服务端 /bg-random 选源）+ 自定义背景池（与挂件共享 localStorage）
 (function(){
-  const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg';
-  let bgTimer = null;
+  const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg', R18_KEY = 'tsWidgetR18';
+  let bgTimer = null, bgTry = 0, curBgUrl = '';   // 当前真正显示的那张（下载必须与之一致）
+  // 服务端配置：是否允许 R18、轮换间隔（改配置后刷新页面即生效，无需重启）
+  let bgCfg = {enabled:true, r18_allowed:false, interval:60};
   const customPool = ()=>{ try{ return JSON.parse(localStorage.getItem(CBG_KEY)||'[]'); }catch(e){ return []; } };
+  const r18On = ()=> bgCfg.r18_allowed && localStorage.getItem(R18_KEY) === '1';
   // 经 body::before 叠层绘制（400ms 淡入过渡）
   const paintBg = url => {
+    curBgUrl = (url && !String(url).startsWith('data:')) ? String(url) : '';
     document.body.style.setProperty('--userbg', url ? 'url("'+url+'")' : 'none');
     document.body.classList.toggle('hasbg', !!url);
   };
+  const setSkinIcon = on => {
+    const b = $('#skinBtn'); if(!b) return;
+    b.classList.toggle('off', !on);
+    b.title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）';
+  };
+  const syncR18Btn = ()=>{
+    const b = $('#r18Btn'); if(!b) return;
+    b.style.display = bgCfg.r18_allowed ? 'flex' : 'none';
+    b.classList.toggle('on', r18On());
+    b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
+  };
+  // 在线图：/bg-random 现在由服务端代理下发（返回图片字节）。这里用 fetch→blob→objectURL
+  // 上色，保证**屏幕上显示的字节 = 服务端刚落盘的那份**，下载下来不会是另一张。
+  // 失败就换下一个源（n 递增），4 次仍失败 → 纯色。
+  let curBgObj = '';
+  const loadOnline = async ()=>{
+    if(!bgCfg.enabled){ paintBg(''); setSkinIcon(false); return; }
+    const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
+    try{
+      const r = await fetch(API + '/bg-random?t=' + Date.now() + '&n=' + bgTry + '&o=' + o
+                            + (r18On() ? '&r18=1' : ''), {cache:'no-store'});
+      if(!r.ok) throw new Error('http '+r.status);
+      const blob = await r.blob();
+      if(!blob.size || !/^image\//.test(blob.type)) throw new Error('not an image');
+      if(curBgObj) URL.revokeObjectURL(curBgObj);
+      curBgObj = URL.createObjectURL(blob);
+      bgTry = 0; paintBg(curBgObj); setSkinIcon(true);
+    }catch(e){
+      if(bgTry < 4){ bgTry++; loadOnline(); return; }
+      bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
+    }
+  };
+  const rotate = (fn, sec)=>{
+    if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
+    const s = Number(sec) > 0 ? Math.max(15, Number(sec)) : 0;
+    if(s) bgTimer = setInterval(()=>{ if(!document.hidden) fn(); }, s * 1000);
+  };
   const applyBg = on => {
-    clearInterval(bgTimer); bgTimer = null;
+    if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
     document.body.classList.toggle('bg-on', on);
     if(!on){ paintBg(''); return; }
     const pool = customPool();
     if(pool.length){
-      // 自定义池：加载随机选一张 + 每 60s 随机轮换
-      paintBg(pool[Math.floor(Math.random()*pool.length)]);
-      bgTimer = setInterval(()=>{
-        const p = customPool();
-        if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]);
-      }, 60000);
+      // 自定义池：随机一张 + 按配置间隔轮换
+      const pick = ()=> pool[Math.floor(Math.random()*pool.length)];
+      paintBg(pick());
+      rotate(()=>{ const p = customPool(); if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]); }, bgCfg.interval);
     } else {
-      // 线上随机图；加载失败静默回退
-      const img = new Image();
-      img.onload = ()=>paintBg(img.src);
-      img.onerror = ()=>{ paintBg(''); document.body.classList.remove('bg-on'); };
-      img.src = 'https://image.astrdark.cyou/random?type=img&dir=image&orientation=auto&t=' + Date.now();
+      bgTry = 0; loadOnline();
+      rotate(loadOnline, bgCfg.interval);
     }
   };
   const toast = msg => {
@@ -5561,7 +7234,6 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     clearTimeout(t._tm);
     t._tm = setTimeout(()=>{ t.style.opacity = '0'; }, 1600);
   };
-  const syncIcon = on => { $('#skinBtn').textContent = on ? '👕' : '🚫'; $('#skinBtn').title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）'; };
   // 自定义背景：选 1-10 张图，canvas 压缩（长边≤1280 JPEG q0.8，超限降档 960/q0.7 再逐张减少）存 localStorage
   const compressImg = (file, maxSide, q) => new Promise((res, rej)=>{
     const r = new FileReader();
@@ -5627,14 +7299,73 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     syncBgToServer('');
     toast('已清除自定义背景，恢复线上随机图');
   };
+  // 先按本地状态立即上色（避免闪白），再拉服务端配置细化（R18 按钮 / 轮换间隔）
   applyBg(bgOn());
-  syncIcon(bgOn());
+  setSkinIcon(bgOn());
+  syncR18Btn();
+  fetch(API+'/bg-config', {cache:'no-store'}).then(r=>r.json()).then(c=>{
+    if(c && typeof c === 'object'){ bgCfg = Object.assign(bgCfg, c); }
+    syncR18Btn();
+    applyBg(bgOn());
+    setSkinIcon(bgOn());
+  }).catch(()=>{});
   $('#skinBtn').onclick = ()=>{
     const now = bgOn();
     localStorage.setItem(BG_KEY, now ? '0' : '1');
     applyBg(!now);
-    syncIcon(!now);
+    setSkinIcon(!now);
     toast('随机背景：' + (!now ? '开' : '关'));
+  };
+  const dlBtn = $('#dlBtn');
+  if(dlBtn) dlBtn.onclick = async ()=>{
+    try{
+      const cur = getComputedStyle(document.body).getPropertyValue('--userbg').trim();
+      const m = cur.match(/^url\(["']?(.*?)["']?\)$/);
+      const src = m ? m[1] : '';
+      const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
+      // 自定义(data:) 或 blob: 直接取这份；在线背景走 /bg-file（返回当前库里的那张）
+      const target = src || (API + '/bg-file?o=' + o + (r18On() ? '&r18=1' : ''));
+      // 先弹"另存为"（必须在用户手势内），再取字节写入；不支持则退回浏览器下载
+      let handle = null;
+      if(window.showSaveFilePicker){
+        try{
+          handle = await window.showSaveFilePicker({
+            suggestedName: 'kira-bg-' + Date.now() + '.jpg',
+            types: [{description: '图片', accept: {'image/*': ['.jpg', '.jpeg', '.png', '.webp', '.gif']}}]
+          });
+        }catch(e){
+          if(e && e.name === 'AbortError') return;   // 用户取消
+          handle = null;
+        }
+      }
+      const resp = await fetch(target, {cache:'no-store'});
+      if(!resp.ok) throw new Error('http '+resp.status);
+      const blob = await resp.blob();
+      if(!blob.size) throw new Error('empty');
+      if(handle){
+        const w = await handle.createWritable();
+        await w.write(blob);
+        await w.close();
+        toast('已保存到所选位置');
+        return;
+      }
+      const ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+      const u = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = u; a.download = 'kira-bg-' + Date.now() + '.' + ext;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(u), 30000);
+      toast('已开始保存…');
+    }catch(e){ toast('保存失败，请稍后再试'); }
+  };
+  const r18Btn = $('#r18Btn');
+  if(r18Btn) r18Btn.onclick = ()=>{
+    if(!bgCfg.r18_allowed) return;
+    const next = !r18On();
+    localStorage.setItem(R18_KEY, next ? '1' : '0');
+    syncR18Btn();
+    if(bgOn()){ applyBg(true); setSkinIcon(true); }
+    toast(next ? 'R18 图源：开' : 'R18 图源：关');
   };
 })();
 
@@ -5672,13 +7403,13 @@ function renderAlert(){
     const win = (r.time_start||r.time_end||r.time_window)?` · 时段 <b>${aesc(r.time_start||'00:00')}${r.time_window?'+'+aesc(r.time_window)+'min':''}${r.time_end?'~'+aesc(r.time_end):''}</b>`:'';
     const cd = (r.max_alerts&&r.max_alerts>1)?` · 连续提醒 <b>${r.max_alerts}次/${r.alert_interval||300}s</b>`:'';
     const trg = r.trigger==='step' ? ` · 每新增 <b>${r.threshold}</b> 提醒一次` : '';
-    const img = (r.mode==='llm'?r.llm_send_image:r.send_image)?' · 📷 补发概况图':'';
+    const img = (r.mode==='llm'?r.llm_send_image:r.send_image)?' · <svg class="ti"><use href="#i-cam"/></svg> 补发概况图':'';
     const fired = ALERT.fired[r.id]?`<span style="color:var(--ok);font-size:11px;background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);padding:2px 8px;border-radius:6px">已触发 ${aesc(ALERT.fired[r.id])}</span>`:'';
     const dnames = (r.deliveries||[]).map(id=>{const d=ALERT.deliveries.find(x=>x.id===id);return d?(d.enabled?d.name:`<span style="color:var(--dim);text-decoration:line-through">${d.name}</span>`):id}).join('、')||'<span style="color:var(--err)">未配置投递</span>';
     return `<div style="background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px;${r.enabled?'':'opacity:.5'}">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <span style="font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600;color:${ALERT_TAG[r.type]};background:${ALERT_TAG[r.type]}22;border:1px solid ${ALERT_TAG[r.type]}44">${t}</span>
-        <span style="font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600;color:${r.mode==='llm'?'#fbbf24':'#34d399'};background:${r.mode==='llm'?'rgba(251,191,36,.12)':'rgba(52,211,153,.12)'};border:1px solid ${r.mode==='llm'?'rgba(251,191,36,.3)':'rgba(52,211,153,.3)'}">${r.mode==='llm'?'🤖 发给 LLM':'⚡ 机械直发'}</span>
+        <span style="font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600;color:${r.mode==='llm'?'#fbbf24':'#34d399'};background:${r.mode==='llm'?'rgba(251,191,36,.12)':'rgba(52,211,153,.12)'};border:1px solid ${r.mode==='llm'?'rgba(251,191,36,.3)':'rgba(52,211,153,.3)'}">${r.mode==='llm'?'发给 LLM':'机械直发'}</span>
         <label class="sw" title="${r.enabled?'停用该规则':'启用该规则'}"><input type="checkbox" ${r.enabled?'checked':''} onchange="alertToggle('${r.id}',this.checked)"><i></i></label>
         <span style="font-weight:600;font-size:13px">${aesc(r.name||r.id)}</span>
         ${fired}
@@ -5725,7 +7456,7 @@ async function saveAlertConfig(){
     const r = await fetch(API+'/alert-config', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({deliveries: ALERT.deliveries, rules: ALERT.rules})});
     const d = await r.json();
-    if(d.ok){ toast('配置已保存 ✓'); return true; }
+    if(d.ok){ toast('配置已保存'); return true; }
     toast('保存失败: '+(d.msg||'未知错误')); return false;
   }catch(e){ toast('保存失败: '+e); return false; }
 }
@@ -5817,10 +7548,10 @@ function alertEditRule(id){
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
       <div style="margin-bottom:12px"><label style="font-size:12px;color:var(--dim);font-weight:600">机械直发话语（direct 模式）</label>
-        <textarea id="ar_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="⚠️ {name} 余额仅剩 {value} {unit}，阈值 {threshold}">${r?aesc(r.message||''):''}</textarea>
+        <textarea id="ar_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="{name} 余额仅剩 {value} {unit}，阈值 {threshold}">${r?aesc(r.message||''):''}</textarea>
         <div style="color:var(--dim);font-size:11px;margin-top:4px">可用：<code>{name}</code> 目标名 · <code>{value}</code> 当前值 · <code>{unit}</code> 单位 · <code>{threshold}</code> 阈值 · <code>{type}</code> 类型</div></div>
       <div id="ar_llm_msg_row" style="margin-bottom:12px;display:${mode==='llm'?'':'none'}"><label style="font-size:12px;color:var(--dim);font-weight:600">LLM 提醒素材（llm 模式，bot 感知后主动告知用户）</label>
-        <textarea id="ar_llm_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="⚠️ {name} 余额仅剩 {value} {unit}。请告知用户情况">${r?aesc(r.llm_message||''):''}</textarea>
+        <textarea id="ar_llm_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="{name} 余额仅剩 {value} {unit}。请告知用户情况">${r?aesc(r.llm_message||''):''}</textarea>
         <div style="color:var(--dim);font-size:11px;margin-top:4px">留空=默认「…请告知用户情况」；可用占位符同上</div></div>
       <div style="margin-bottom:12px"><label style="font-size:12px;color:var(--dim);font-weight:600">最大连续提醒次数</label>
         <input id="ar_max_alerts" type="number" min="1" value="${r?(r.max_alerts!=null?r.max_alerts:1):1}" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:13px;margin-top:4px">
@@ -5927,7 +7658,7 @@ function alertPreview(){
   const unit = type==='balance'?'元':(type==='token'?'tokens':'元');
   const isLlm = document.querySelector('input[name=ar_mode]:checked').value==='llm';
   const msg = (isLlm ? $('#ar_llm_message').value.trim() : $('#ar_message').value.trim())
-    || `⚠️ ${ALERT_TYPE[type]}预警：${target} 已达 {value} {unit}` + (isLlm?'。请告知用户情况':'');
+    || `${ALERT_TYPE[type]}预警：${target} 已达 {value} {unit}` + (isLlm?'。请告知用户情况':'');
   const pv = msg.replace(/\{name\}/g,target).replace(/\{value\}/g,thDisp).replace(/\{unit\}/g,unit)
     .replace(/\{threshold\}/g,thDisp).replace(/\{type\}/g,ALERT_TYPE[type]).replace(/\{target\}/g,target);
   $('#ar_preview').textContent = pv;
@@ -6002,6 +7733,7 @@ $('#alertAddDel').onclick = ()=>alertEditDel(null);
 $('#alertEditClose').onclick = ()=>$('#alertEditor').style.display='none';
 $('#alertDelClose').onclick = ()=>$('#alertDelEditor').style.display='none';
 </script>
+</div>
 </body>
 </html>
 """
@@ -6022,6 +7754,11 @@ body.hasbg::before{opacity:1}
 @media (prefers-reduced-motion: reduce){ #w,#w.ball,#skinBtn{backdrop-filter:none!important;-webkit-backdrop-filter:none!important} *{transition:none!important;animation:none!important} body::before{transition:none!important} }
 #skinBtn,#bgBtn{position:fixed;right:10px;bottom:10px;width:28px;height:28px;border-radius:50%;border:1px solid #334155;background:rgba(30,41,59,.7);color:#94a3b8;cursor:pointer;font-size:14px;z-index:9999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)}
 #bgBtn{right:46px}
+.wico{width:14px;height:14px;display:block;pointer-events:none;flex:none}
+.wico-off{display:none}
+#skinBtn.off .wico-on{display:none}
+#skinBtn.off .wico-off{display:block}
+.hbtn .wico{width:13px;height:13px}
 #skinBtn:hover,#bgBtn:hover{color:#e2e8f0;border-color:#38bdf8}
 #w{position:fixed;left:16px;top:16px;width:300px;background:var(--bg);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.45);backdrop-filter:blur(8px);user-select:none;z-index:9999}
 #w.ball{width:56px;height:56px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:move;background:var(--bg);box-shadow:0 6px 20px rgba(0,0,0,.45);border:1px solid var(--line)}
@@ -6052,14 +7789,21 @@ body.grabbing,body.grabbing *{cursor:grabbing!important}
 </style>
 </head>
 <body>
-<button id="skinBtn" title="随机背景开关">👕</button>
-<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除">🖼</button>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<symbol id="i-spark" viewBox="0 0 24 24"><path d="M11.4 3.3l1.55 4.05 4.05 1.55-4.05 1.55L11.4 14.5 9.85 10.45 5.8 8.9l4.05-1.55z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M18.1 14.4l.85 2.05 2.05.85-2.05.85-.85 2.05-.85-2.05-2.05-.85 2.05-.85z" fill="currentColor"/></symbol>
+<symbol id="i-slash" viewBox="0 0 24 24"><path d="M5.2 18.8L18.8 5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="i-image" viewBox="0 0 24 24"><rect x="3.4" y="4.8" width="17.2" height="14.4" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8.7" cy="9.7" r="1.45" fill="currentColor"/><path d="M4.6 17.3l4.5-4.2 3.1 2.85 3.3-3.55 4.1 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="M9.2 3.9h5.6l-.75 4.9 3.15 2.45-.55 1.5H13v6.1l-1 1.5-1-1.5v-6.1H6.35l-.55-1.5L8.95 8.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+<symbol id="i-pop" viewBox="0 0 24 24"><rect x="3.4" y="7.4" width="11.4" height="11.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.4 3.8h9.8v9.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.2 3.8l-7.4 7.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+</defs></svg>
+<button id="skinBtn" title="随机背景：开（点击关闭）"><svg class="wico wico-on"><use href="#i-spark"/></svg><svg class="wico wico-off"><use href="#i-spark"/><use href="#i-slash"/></svg></button>
+<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除"><svg class="wico"><use href="#i-image"/></svg></button>
 <div id="w">
   <div class="head" id="hd">
     <span class="dot" id="dot"></span>
     <span class="t" id="title">Token 挂件</span>
-    <button class="hbtn" id="pip" title="置顶浮窗（PiP）" style="display:none">📌</button>
-    <button class="hbtn" id="pop" title="独立小窗">⧉</button>
+    <button class="hbtn" id="pip" title="置顶浮窗（PiP）" style="display:none"><svg class="wico"><use href="#i-pin"/></svg></button>
+    <button class="hbtn" id="pop" title="独立小窗"><svg class="wico"><use href="#i-pop"/></svg></button>
     <button class="hbtn" id="fold" title="折叠">—</button>
   </div>
   <div class="body" id="body">
@@ -6160,9 +7904,11 @@ async function refresh(){
 refresh();
 setInterval(()=>{ if(!document.hidden) refresh(); }, 5000);
 document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refresh(); });
-// 随机背景（默认开，右下角 👕 点击关闭）+ 自定义背景池（🖼 单击选图、双击清除；localStorage 共享，PiP 同步）
-const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg';
-let bgTimer = null;
+// 随机背景：多图源自动降级（服务端 /bg-random 选源）+ 自定义背景池（localStorage 共享，PiP 同步）
+const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg', R18_KEY = 'tsWidgetR18';
+let bgTimer = null, bgTry = 0;
+let bgCfg = {enabled:true, r18_allowed:false, interval:60};
+const r18On = ()=> bgCfg.r18_allowed && localStorage.getItem(R18_KEY) === '1';
 const customPool = ()=>{ try{ return JSON.parse(localStorage.getItem(CBG_KEY)||'[]'); }catch(e){ return []; } };
 // 经 body::before 叠层绘制（400ms 淡入过渡），PiP 活动窗口同步
 function paintBg(url){
@@ -6175,30 +7921,47 @@ function paintBg(url){
     pb.classList.toggle('hasbg', !!url);
   }
 }
+function loadOnlineBg(){
+  const img = new Image();
+  img.onload = ()=>{ bgTry = 0; paintBg(img.src); setSkinIcon(true); };
+  img.onerror = ()=>{
+    if(bgTry < 4){ bgTry++; loadOnlineBg(); return; }
+    bgTry = 0; paintBg('');
+  };
+  // 挂件只展示、不下载：用 302 直连图源，省服务端带宽
+  img.src = API + '/bg-random?t=' + Date.now() + '&n=' + bgTry + '&o=portrait' + (r18On() ? '&r18=1' : '') + '&redirect=1';
+}
+function setSkinIcon(on){
+  const b = $('#skinBtn'); if(!b) return;
+  b.classList.toggle('off', !on);
+  b.title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）';
+}
+function rotateBg(fn, sec){
+  if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
+  const v = Number(sec) > 0 ? Math.max(15, Number(sec)) : 0;
+  if(v) bgTimer = setInterval(fn, v * 1000);
+}
 function applyBg(on){
-  clearInterval(bgTimer); bgTimer = null;
+  if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
   if(!on){ paintBg(''); return; }
   const pool = customPool();
   if(pool.length){
-    // 自定义池：加载随机选一张 + 每 60s 随机轮换
-    paintBg(pool[Math.floor(Math.random()*pool.length)]);
-    bgTimer = setInterval(()=>{
-      const p = customPool();
-      if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]);
-    }, 60000);
+    // 自定义池：随机一张 + 按配置间隔轮换
+    const pick = ()=> pool[Math.floor(Math.random()*pool.length)];
+    paintBg(pick());
+    rotateBg(()=>{ const p = customPool(); if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]); }, bgCfg.interval);
   } else {
-    // 线上随机图；加载失败静默回退
-    const img = new Image();
-    img.onload = ()=>paintBg(img.src);
-    img.onerror = ()=>paintBg('');
-    img.src = 'https://image.astrdark.cyou/random?type=img&dir=image&orientation=auto&t=' + Date.now();
+    bgTry = 0; loadOnlineBg();
+    rotateBg(()=>{ if(!document.hidden) loadOnlineBg(); }, bgCfg.interval);
   }
 }
 (function(){
-  const syncIcon = on => { $('#skinBtn').textContent = on ? '👕' : '🚫'; $('#skinBtn').title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）'; };
+  const syncIcon = on => setSkinIcon(on);
   const bgOn = localStorage.getItem(BG_KEY) !== '0';
   applyBg(bgOn);
   syncIcon(bgOn);
+  // 拉一次服务端配置：是否允许 R18 / 轮换间隔（改配置后刷新即生效）
+  try{ fetch(API+'/bg-config', {cache:'no-store'}).then(r=>r.json()).then(c=>{ if(c && typeof c==='object'){ bgCfg = Object.assign(bgCfg, c); } applyBg(bgOn); syncIcon(bgOn); }).catch(()=>{}); }catch(e){}
   $('#skinBtn').onclick = ()=>{
     const now = localStorage.getItem(BG_KEY) !== '0';
     localStorage.setItem(BG_KEY, now ? '0' : '1');
@@ -6375,7 +8138,7 @@ async function openPip(){
     document.body.appendChild(wEl);
   }, {once:true});
 }
-// 📌：浏览器支持即显示。侧边栏模式直接在当前 iframe 调 PiP（成功即一步到位，浮窗归属主标签页）；
+// 置顶：浏览器支持即显示。侧边栏模式直接在当前 iframe 调 PiP（成功即一步到位，浮窗归属主标签页）；
 // 被 SecurityError/NotAllowedError 拒绝时回退：toast 提示并自动弹出独立小窗；弹窗模式保持手动点
 if('documentPictureInPicture' in window){
   w$('#pip').style.display = '';
@@ -6384,7 +8147,7 @@ if('documentPictureInPicture' in window){
       await openPip();
     }catch(e){
       if(!IS_POP){
-        toast('无法直接置顶：需先弹出独立小窗，已为你打开，请在小窗中点 📌');
+        toast('无法直接置顶：需先弹出独立小窗，已为你打开，请在小窗中点置顶按钮');
         openPop();
       }
       /* 弹窗模式下失败（含用户取消）静默 */
