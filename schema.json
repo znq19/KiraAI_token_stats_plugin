@@ -146,33 +146,65 @@
    "rules": {
     "type": "json",
     "name": "价格规则",
-    "default": [
-     {
-      "name": "DeepSeek V4-Flash（官方价）",
-      "model_match": "flash",
-      "currency": "CNY",
-      "peak_enabled": true,
-      "hit_peak": 0.1,
-      "hit_off": 0.05,
-      "miss_peak": 3.0,
-      "miss_off": 1.5,
-      "out_peak": 9.0,
-      "out_off": 4.5
-     },
-     {
-      "name": "DeepSeek V4-Pro（官方价）",
-      "model_match": "pro",
-      "currency": "CNY",
-      "peak_enabled": true,
-      "hit_peak": 0.3,
-      "hit_off": 0.15,
-      "miss_peak": 9.0,
-      "miss_off": 4.5,
-      "out_peak": 27.0,
-      "out_off": 13.5
-     }
+    "default": [],
+    "hint": "推荐在 WebUI 侧边栏「Token 用量 → 价格规则」页可视化编辑，或点「同步价格目录」从 models.dev（社区维护，Magpie 同源）自动生成。字段：name, url_match, channel_match, model_match, currency, unit, peak_enabled, peak_profile, enabled, hit_peak/hit_off, miss_peak/miss_off, out_peak/out_off。匹配加权 URL=4 / 模型=2 / 渠道=1，同分时手写规则优先。"
+   }
+  }
+ },
+ "section_pricing_sync": {
+  "type": "section",
+  "name": "价格目录同步",
+  "collapsed": true,
+  "fields": {
+   "enable_pricing_sync": {
+    "type": "switch",
+    "name": "启用价格目录同步",
+    "default": true,
+    "hint": "从 models.dev（社区维护的模型目录，Magpie 的目录也来自它）拉取「USD/百万 tokens」报价，折算成人民币后可一键生成/更新价格规则。只增删带 models.dev 标记的规则，你手写的规则一条都不动。"
+   },
+   "pricing_sync_mode": {
+    "type": "string",
+    "name": "同步方式",
+    "default": "auto",
+    "options": [
+     "suggest",
+     "auto"
     ],
-    "hint": "推荐在 WebUI 侧边栏「Token 用量 → 价格规则」页可视化编辑（添加/编辑/删除），无需手写 JSON。字段说明：每条规则 = {name, url_match(可选), channel_match(可选), model_match(可选), currency(可选：CNY=元/百万tokens 默认，积分=积分/百万tokens 如京东积分制渠道), unit(可选：显示单位，留空=只显示数字，默认 CNY→¥、积分→积分), peak_enabled, peak_profile(可选：峰谷方案名，默认「默认工作日」), enabled(可选：false=禁用该规则), hit_peak, hit_off, miss_peak, miss_off, out_peak, out_off}。匹配加权：URL命中=4分，模型=2分，渠道名=1分，取最高分规则（禁用规则不参与匹配）。峰谷方案库在 WebUI 价格规则页管理（peak_profiles 字段，格式 [{\"name\":\"方案名\",\"windows\":[[\"09:00\",\"12:00\"],...]}]，每条规则可选自己的方案）。双币种费用分桶累计，永不混算。建议按 URL（endpoint 域名）配置"
+    "hint": "auto=后台到期自动写入（默认，只改 models.dev 来源的规则，且价格真有变化才写）；suggest=只在价格规则页给预览，点按钮才写。"
+   },
+   "pricing_sync_hours": {
+    "type": "integer",
+    "name": "刷新间隔（小时）",
+    "default": 3,
+    "hint": "后台检查价格目录的间隔（默认 3 小时，1–720）。只在检测到价格变化时才写配置并热重载。"
+   },
+   "pricing_sync_url": {
+    "type": "string",
+    "name": "目录地址",
+    "default": "https://models.dev/api.json",
+    "hint": "默认 models.dev 官方 api.json；也可填镜像或自建目录（结构相同）。拉取会走系统代理（HTTPS_PROXY/ALL_PROXY）。"
+   },
+   "pricing_sync_providers": {
+    "type": "string",
+    "name": "优先 Provider",
+    "default": "",
+    "hint": "逗号分隔的 models.dev provider id（如 deepseek,google,openai）。列出即优先采用它们的报价；同名模型仍只保留一条规则，未列出的 provider 作为兜底。留空=按「厂牌匹配 + 一手渠道优先」自动选。"
+   },
+   "pricing_sync_scope": {
+    "type": "string",
+    "name": "同步范围",
+    "default": "used",
+    "options": [
+     "used",
+     "all"
+    ],
+    "hint": "used=只同步历史里真正用过的模型（默认，规则表不会膨胀）；all=同步目录全部（上限 800 条，规则多了会拖慢历史费用重算）。"
+   },
+   "pricing_fx_usd_cny": {
+    "type": "float",
+    "name": "美元折算汇率",
+    "default": 7.2,
+    "hint": "models.dev 报价是美元/百万 tokens；本插件统一按人民币显示，这里填折算汇率（1–50）。"
    }
   }
  },
@@ -343,6 +375,18 @@
     "name": "紧凑模式",
     "default": false,
     "hint": "挂件卡片更窄、字号更小，减少遮挡"
+   },
+   "enable_home_widget": {
+    "type": "switch",
+    "name": "首页概览小组件",
+    "default": true,
+    "hint": "在 WebUI 首页概览页放一张「Token 用量」宽卡：今日 tokens / 命中率 / 费用 / 近 7 天迷你柱图 + 随机背景缩略图。数据只读内存聚合，不额外扫日志。"
+   },
+   "home_widget_r18": {
+    "type": "switch",
+    "name": "首页组件使用 R18 图源",
+    "default": true,
+    "hint": "跟随「背景 → 允许 R18 图源」总开关：总开关关=永远普通图；总开关开且此项开=首页组件也用 R18 源。首页仅管理员可见。"
    }
   }
  },
@@ -375,6 +419,14 @@
     "name": "轮换间隔（秒）",
     "default": 60,
     "hint": "背景图换一张的间隔，建议 60–600 秒；0 = 不自动轮换（每次加载页面换一张）。"
+   },
+   "bg_keep": {
+    "type": "integer",
+    "name": "背景保留张数",
+    "default": 20,
+    "minimum": 1,
+    "maximum": 200,
+    "hint": "最近下载/轮换的背景图保留多少张（文件名带时间戳，bot 可回看/复用最近这些图）"
    },
    "enable_r18": {
     "type": "switch",
@@ -416,6 +468,22 @@
     "default": 30,
     "minimum": 1,
     "hint": "每个会话的临时状态（上次消息文本、错误计数游标）超过该时长无活动自动清理，防止长期运行内存缓慢增长"
+   },
+   "render_keep": {
+    "type": "integer",
+    "name": "渲染图保留张数",
+    "default": 20,
+    "minimum": 1,
+    "maximum": 200,
+    "hint": "概览图/余额图最多保留多少张（保留最近的）"
+   },
+   "render_max_age_days": {
+    "type": "integer",
+    "name": "渲染图最长保留天数",
+    "default": 7,
+    "minimum": 0,
+    "maximum": 365,
+    "hint": "超过天数的渲染图在启动/出图时删除；0 = 不限天数，只按张数保留"
    }
   }
  },

@@ -7,7 +7,7 @@
   B3 R18 链路 = JSON 源在前，普通图垫底（永不把普通图当 R18 用）
   B4 池子命中时零网络调用；index=None 随机、给值按位取（失败重试换源）
   B5 R18 需要「总开关 + 会话白名单前缀匹配」，缺一不可
-  B6 /bg-random：正常 302、禁用 204、全部源失败 204
+  B6 /bg-random：代理下发 200、抓取失败回落 302、禁用/全失败 204
   B7 /bg-config：字段齐全，且不泄露图片直链
 
 Run:
@@ -144,13 +144,30 @@ def main():
 
     # B6 /bg-random
     async def b6():
+        import tempfile
         p7 = make_plugin()
+        p7._data_dir = Path(tempfile.mkdtemp(prefix="ts_b6_"))
+        async def fake_dl(url):
+            return b"\x89PNGbody", "image/png"
+        p7._download_bg = fake_dl
         r = await p7.api_bg_random(FakeReq())
-        check("B6 正常返回 302", resp_status(r) == 302, resp_status(r))
-        loc = resp_location(r)
-        check("B6 302 目标是图源直链",
-              loc.startswith("http"), loc)
+        check("B6 服务端代理下发 200", resp_status(r) == 200, resp_status(r))
+        check("B6 返回的正是抓到的字节", getattr(r, "body", b"") == b"\x89PNGbody",
+              len(getattr(r, "body", b"")))
         check("B6 禁止缓存", "no-store" in str(getattr(r, "headers", {})).lower())
+        check("B6 记录当前图 URL（下载用）",
+              p7._bg_file_for == p7._bg_last_served and p7._bg_is_served(p7._bg_last_served),
+              (p7._bg_file_for, p7._bg_last_served))
+
+        # 抓取失败：回落 302，至少还有图
+        p7b = make_plugin()
+        async def dead_dl(url):
+            return b"", ""
+        p7b._download_bg = dead_dl
+        r0 = await p7b.api_bg_random(FakeReq())
+        check("B6 抓取失败回落 302", resp_status(r0) == 302 and resp_location(r0).startswith("http"),
+              (resp_status(r0), resp_location(r0)))
+        check("B6 回落时也登记 URL", p7b._bg_is_served(resp_location(r0)), resp_location(r0))
 
         p8 = make_plugin(enable_online_bg=False)
         r2 = await p8.api_bg_random(FakeReq())
@@ -160,8 +177,8 @@ def main():
         async def dead(url, path):
             return ""
         p9._bg_fetch_json = dead
-        p9._bg_seed_pool = lambda key, r18: []      # 模拟所有源都不可用
-        p9._bg_chain = lambda r18=False: [("json", "x", "http://x", ("a",))]
+        p9._bg_seed_pool = lambda key, r18, o="any": []   # 模拟所有源都不可用
+        p9._bg_chain = lambda r18=False, o="any": [("json", "x", "http://x", ("a",))]
         r3 = await p9.api_bg_random(FakeReq())
         check("B6 全部源失败 ⇒ 204（不抛异常）", resp_status(r3) == 204, resp_status(r3))
 
@@ -264,6 +281,103 @@ def main():
             os.environ.pop(k, None)
             if v is not None:
                 os.environ[k] = v
+
+    # ── B9 下载必须与"当前展示的那张"一致（货要对版）──
+    async def b9():
+        import tempfile
+        p10 = make_plugin()
+        p10._data_dir = Path(tempfile.mkdtemp(prefix="ts_b9_"))
+        calls = {"u": ""}
+        async def fake_dl(url):
+            calls["u"] = url
+            return b"\xff\xd8fakejpeg", "image/jpeg"
+        p10._download_bg = fake_dl
+        # 1) /bg-random 代理下发一张 → 记录为已下发并落盘
+        r = await p10.api_bg_random(FakeReq())
+        served = p10._bg_last_served
+        check("B9 /bg-random 登记已下发 URL", bool(served) and p10._bg_is_served(served), served)
+        check("B9 代理下发后缓存归属正确", p10._bg_file_for == served, p10._bg_file_for)
+        calls["u"] = ""
+        r2 = await p10.api_bg_file(FakeReq(u=served))
+        check("B9 下载直接返回缓存，不再打图源", calls["u"] == "", calls["u"])
+        check("B9 返回 200 且内容一致",
+              resp_status(r2) in (None, 200) and getattr(r2, "body", b"") == b"\xff\xd8fakejpeg",
+              (resp_status(r2), len(getattr(r2, "body", b""))))
+
+        # 2) 未下发过的 URL ⇒ 400，且不会去下载（防任意 URL 代理）
+        calls["u"] = ""
+        r3 = await p10.api_bg_file(FakeReq(u="https://evil.example/x.jpg"))
+        check("B9 未登记的 u= 直接 400", resp_status(r3) == 400, resp_status(r3))
+        check("B9 未登记的 u= 不会发起下载", calls["u"] == "", calls["u"])
+
+    asyncio.run(b9())
+
+    # ── B10 bot 路径：只有缓存字节确实来自这张图时才记录 URL ──
+    async def b10():
+        import tempfile
+        p11 = make_plugin()
+        p11._data_dir = Path(tempfile.mkdtemp(prefix="ts_b10_"))
+        async def ok_dl(url):
+            return b"\x89PNGdata", "image/png"
+        p11._download_bg = ok_dl
+        fp = await p11._cache_bg_bytes("https://a.example/1.png")
+        got = (bool(fp), p11._bg_file_for)
+        async def bad_dl(url):
+            return b"", ""
+        p11._download_bg = bad_dl
+        fp2 = await p11._cache_bg_bytes("https://a.example/2.png")
+        return got, (fp2, p11._bg_file_for)
+
+    (ok1, url1), (fp2, url2) = asyncio.run(b10())
+    check("B10 缓存成功 ⇒ 记录对应 URL", ok1 and url1 == "https://a.example/1.png", (ok1, url1))
+    check("B10 缓存失败 ⇒ 清空 URL（不沿用上一张）", fp2 == "" and url2 == "", (fp2, url2))
+
+    # ── B11 背景库：保留最近 N 张、旧单文件迁移、URL 反查 ──
+    def b11_legacy():
+        import tempfile, time as _t
+        d = Path(tempfile.mkdtemp(prefix="ts_b11_"))
+        p11 = make_plugin(); p11._data_dir = d
+        now = _t.time()
+        for name, age in (("bg_last.png", 600), ("bg_last.jpg", 0), ("bg_last.webp.tmp", 7200)):
+            f = d / name; f.write_bytes(b"x"); os.utime(f, (now - age, now - age))
+        p11._cleanup_bg_files()
+        return (sorted(x.name for x in d.glob("bg_last.*")),
+                sorted(x.name for x in (d / "bg").glob("bg_*.*")),
+                len(p11._bg_index))
+    legacy_left, lib_files, idx_len = b11_legacy()
+    check("B11 旧版单文件被迁移，不再残留", legacy_left == [], legacy_left)
+    check("B11 迁移后库中恰好一张", len(lib_files) == 1 and idx_len == 1, (lib_files, idx_len))
+    check("B11 迁移文件来自最新那张", lib_files and lib_files[0].endswith(".jpg"), lib_files)
+
+    def b11_keep():
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="ts_b11k_"))
+        p = make_plugin(); p._data_dir = d; p.bg_keep = 5
+        for i in range(30):
+            p._save_bg_data(b"img-%d" % i, "image/png", url="u%d" % (i % 3))
+        files = sorted(x.name for x in (d / "bg").glob("bg_*.png"))
+        return files, len(p._bg_index), (d / "bg_index.json").exists()
+    files11, idx11, has_idx = b11_keep()
+    check("B11 只保留最近 bg_keep 张", len(files11) == 5, len(files11))
+    check("B11 索引同步修剪", idx11 == 5, idx11)
+    check("B11 索引落盘", has_idx, has_idx)
+    import re as _re
+    check("B11 文件名简洁（时间戳，无哈希）",
+          all(_re.match(r"^bg_\d{8}_\d{6}(-\d+)?\.png$", n) for n in files11), files11)
+
+    async def b11_lookup():
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="ts_b11l_"))
+        p = make_plugin(); p._data_dir = d; p.bg_keep = 20
+        p._save_bg_data(b"AAA", "image/png", url="https://x/a.png")
+        p._save_bg_data(b"BBB", "image/png", url="https://x/b.png")
+        p._bg_mark_served("https://x/a.png")
+        r = await p.api_bg_file(FakeReq(u="https://x/a.png"))
+        return p._bg_entry_for("https://x/a.png"), r
+    entry11, resp11 = asyncio.run(b11_lookup())
+    check("B11 按 URL 反查到对应那张", entry11 and entry11.get("url") == "https://x/a.png", entry11)
+    check("B11 下载返回该 URL 的字节（不是最新那张）",
+          getattr(resp11, "body", b"") == b"AAA", getattr(resp11, "body", b""))
 
     ok = all(RESULTS)
     print(f"\nTOTAL {sum(RESULTS)}/{len(RESULTS)} passed")
