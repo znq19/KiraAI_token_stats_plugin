@@ -32,6 +32,7 @@ import base64
 import html
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -45,6 +46,7 @@ except Exception:  # pragma: no cover
     msvcrt = None
 
 from fastapi import Request
+from fastapi.responses import RedirectResponse, Response
 
 from core.plugin import BasePlugin, logger, on, Priority, register, PluginPage, PageMenu
 from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent
@@ -78,6 +80,38 @@ RANGES = ("session", "today", "d7", "d30", "total")
 RANGE_LABELS = {"session": "本次", "today": "今天", "d7": "近7天", "d30": "近30天", "total": "累计"}
 
 ERROR_TAG_RE = re.compile(r"出错[：:]")
+
+# ── 在线随机背景图源 ──────────────────────────────────────────
+# 图片直出源：302/200 直接给图，浏览器 <img> 可加载（无需服务端中转）。
+# 顺序即「自动」模式的优先级，按实测延迟从快到慢。
+BG_IMAGE_SOURCES = (
+    ("alcy", "樱道 t.alcy.cc", "https://t.alcy.cc/pc"),
+    ("r10086", "樱道图库", "https://api.r10086.com/%E6%A8%B1%E9%81%93%E9%9A%8F%E6%9C%BA%E5%9B%BE%E7%89%87api%E6%8E%A5%E5%8F%A3.php?%E5%9B%BE%E7%89%87%E7%B3%BB%E5%88%97=%E5%8A%A8%E6%BC%AB%E7%BB%BC%E5%90%881"),
+    ("loliapi", "loliapi", "https://www.loliapi.com/acg/pc/"),
+    ("picre", "pic.re", "https://pic.re/image"),
+)
+# JSON 源：服务端解析一层拿到图片直链（R18 / 备用）
+BG_JSON_SOURCES = (
+    ("lolicon", "lolicon.app", "https://api.lolicon.app/setu/v2?r18=1&num=1&size=regular&excludeAI=true",
+     ("data", 0, "urls", "regular")),
+    ("purrbot", "purrbot", "https://api.purrbot.site/v2/img/nsfw/neko/img", ("link",)),
+    ("nekos", "nekos.life", "https://nekos.life/api/v2/img/lewd", ("url",)),
+)
+BG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+BG_POOL_TTL = 300.0      # 解析结果缓存（秒）
+BG_POOL_MAX = 6          # 每个 key 最多缓存几个直链
+BG_FETCH_TIMEOUT = 6.0   # 单个 JSON 源超时（秒）
+
+
+def _bg_proxy_url() -> str | None:
+    """系统代理（容器/云主机上常靠环境变量注入）。没有就直连。"""
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                "HTTP_PROXY", "http_proxy"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val
+    return None
 
 # ── 后台日志（log.log）ERROR 行扫描 ──
 # 捕捉 KiraAI 控制台/日志文件里的真实错误，重点：LLM 输出错误 XML 格式导致解析失败
@@ -712,10 +746,31 @@ class TokenStatsPlugin(BasePlugin):
         # 会话内临时状态（来源继承/错误游标）无活动清理时间，秒；最小 1 分钟
         self.session_expire_seconds = max(1, int(expire) if expire is not None else 30) * 60
 
-        # ── 挂件（WebUI 悬浮小卡片，默认关闭）──
+        # ── 挂件（WebUI 悬浮小卡片，默认开启）──
         wid = cfg.get("section_widget", {})
         self.enable_widget = bool(wid.get("enable_widget", True))
         self.widget_compact = bool(wid.get("widget_compact", False))
+
+        # ── 背景（在线随机二次元图源）──
+        bgc = cfg.get("section_background", {}) or {}
+        self.bg_enabled = bool(bgc.get("enable_online_bg", True))
+        self.bg_source = str(bgc.get("bg_source", "auto") or "auto").strip().lower()
+        try:
+            self.bg_interval = int(bgc.get("refresh_seconds", 60))
+        except Exception:
+            self.bg_interval = 60
+        # 0 = 不自动轮换；上限 1 小时，避免误填把浏览器刷爆
+        self.bg_interval = max(0, min(3600, self.bg_interval))
+        self.bg_r18_enabled = bool(bgc.get("enable_r18", False))
+        self.bg_r18_sessions = [
+            ln.strip() for ln in str(bgc.get("r18_sessions", "") or "").splitlines() if ln.strip()
+        ]
+        # 解析结果缓存：{"sfw"/"r18": [url, ...]}，避免每次请求都打图源
+        self._bg_pool: dict[str, list[str]] = {}
+        self._bg_pool_at: dict[str, float] = {}
+        self._bg_lock = asyncio.Lock()
+        self._bg_refilling: set[str] = set()
+        self._bg_last = ""   # 渲染链路最近一次解析结果（同步构建时兜底用）
 
         # ── 预警提醒 ──
         al = cfg.get("section_alert", {})
@@ -724,7 +779,7 @@ class TokenStatsPlugin(BasePlugin):
         self.alert_deliveries = list(deliveries) if isinstance(deliveries, list) else []
         rules = al.get("alert_rules", [])
         self.alert_rules = list(rules) if isinstance(rules, list) else []
-        # 旧版默认话语自动迁移：v1.4.2 前默认模板（"⚠️ xxx预警：xxx 已达 xxx" / "📊 今日 tokens 已达 xxx"）
+        # 旧版默认话语自动迁移：v1.4.2 前默认模板（"xxx预警：xxx 已达 xxx" / "今日 tokens 已达 xxx"）
         # 被用户手动保存过的话，清空让新版默认生效（step 带「每新增 N 提醒一次」、llm 带「请告知用户情况」）；
         # 自定义话语（不含"预警："格式）保留
         for _r in self.alert_rules:
@@ -1637,7 +1692,7 @@ class TokenStatsPlugin(BasePlugin):
             return f"{v:0.6f}".rstrip("0").rstrip(".")
 
         # M3：日志发生过裁剪 → 早期计费记录缺失，估算可能偏高，msg 附警告
-        tw = "（⚠ 日志曾裁剪，早期计费缺失，估算可能偏高）" if str(self._log_path) in _LOG_TRIMMED else ""
+        tw = "（注意：日志曾裁剪，早期计费缺失，估算可能偏高）" if str(self._log_path) in _LOG_TRIMMED else ""
 
         try:
             if anchor is not None and anchor_dt is not None:
@@ -2093,7 +2148,7 @@ class TokenStatsPlugin(BasePlugin):
                 # step 模式默认话语：体现「每新增 N 提醒一次」
                 msg = f"📈 {tname}预警：{r.get('target') or '全部'} 每新增 {r.get('threshold')} 提醒一次，当前已达 {v}{unit}"
             else:
-                msg = f"⚠️ {tname}预警：{r.get('target') or '全部'} 已达 {v}{unit}"
+                msg = f"{tname}预警：{r.get('target') or '全部'} 已达 {v}{unit}"
             if is_llm:
                 # llm 模式：bot 感知后主动告知用户
                 msg += "。请告知用户情况"
@@ -2141,7 +2196,7 @@ class TokenStatsPlugin(BasePlugin):
                     sess_name = await self._resolve_sid_name(self._sess["sid"])
                 except Exception:
                     sess_name = ""
-            png = await self._render_summary_png("", sess_name=sess_name, use_thread=True)
+            png = await self._render_summary_png("", sess_name=sess_name, use_thread=True, sid=sid)
             try:
                 await self.ctx.send_message_chain(sid, MessageChain([Image(image=str(png))]))
             except Exception as se:
@@ -2790,20 +2845,27 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
 </body></html>"""
 
     async def _summary_html_safe(self, range_key: str = "", sess_name: str = "",
-                                use_thread: bool = False) -> str:
+                                use_thread: bool = False, sid=None) -> str:
         """构建概览 HTML，**绝不抛异常**（渲染图不再因为聚合/模板出错而整个发不出去）：
           1) 正常构建（use_thread=True 时丢线程，避免阻塞事件循环）
           2) 线程构建失败 → 事件循环内同步重试一次
              （排除「后台线程读聚合字典 / 主循环同时写入」这类并发改动引发的偶发失败）
           3) 仍失败 → 退化成纯文本版极简 HTML，仍然出图
         """
+        # 背景先解析（网络只在异步侧发生，且全程有超时/降级）
+        try:
+            bg_url = await self._render_bg_url(sid)
+        except Exception:  # noqa: BLE001
+            bg_url = ""
+        self._bg_last = bg_url
         if use_thread:
             try:
-                return await asyncio.to_thread(self._build_summary_html, range_key, sess_name=sess_name)
+                return await asyncio.to_thread(
+                    self._build_summary_html, range_key, sess_name=sess_name, bg_url=bg_url)
             except Exception as e:
                 logger.warning(f"[token_stats] 概览 HTML 线程构建失败，事件循环内重试: {e}")
         try:
-            return self._build_summary_html(range_key, sess_name=sess_name)
+            return self._build_summary_html(range_key, sess_name=sess_name, bg_url=bg_url)
         except Exception:
             # exception 级别打完整堆栈：只打一行 message 的话这类问题很难定位
             logger.exception("[token_stats] 概览 HTML 构建失败，退化为纯文本版渲染图")
@@ -2815,11 +2877,12 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         return self._fallback_summary_html(text)
 
     async def _render_summary_png(self, range_key: str = "", sess_name: str = "",
-                                  use_thread: bool = False) -> Path:
+                                  use_thread: bool = False, sid=None) -> Path:
         """概览 HTML → PNG，成功返回文件路径，彻底失败才抛异常（浏览器不可用等环境问题）。
         两次尝试：第 2 次剥掉背景图 <img class="bg">（外网随机图 / data URI 背景是渲染里
         唯一的外部依赖，去掉后纯色背景一定能画出来）。截图产出空文件也算失败并重试。"""
-        html_doc = await self._summary_html_safe(range_key, sess_name=sess_name, use_thread=use_thread)
+        html_doc = await self._summary_html_safe(
+            range_key, sess_name=sess_name, use_thread=use_thread, sid=sid)
         out_dir = self._data_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
         wait_js = ("document.querySelectorAll('img.bg').length===0 || "
@@ -2855,17 +2918,186 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         except Exception:
             pass
 
-    def _render_bg_url(self) -> str:
-        """渲染图背景 URL：优先用户自定义背景（前端同步到插件数据目录 bg_custom.jpg，
-        转 data URI 内联，渲染不依赖外网）；否则返回线上随机图 URL（由 Playwright
-        浏览器加载，与 WebUI 看板同源）。两种都没有 → 空串 = 纯色背景。"""
+    # ── 在线随机背景：图源解析 ─────────────────────────────
+    #
+    # 设计要点：
+    #   · 图片直出源（alcy/r10086/loliapi/pic.re）不需要服务端中转，把 URL 交给
+    #     浏览器即可 —— 零服务端带宽、零阻塞；多个源组成池子轮换。
+    #   · JSON 源（lolicon/purrbot/nekos）只在启用 R18 时参与，服务端解析一次
+    #     拿直链，结果进池子缓存（TTL 5 分钟），避免每次刷新都打上游。
+    #   · 所有网络调用都有超时且**不会抛异常**：源挂了就降级到下一个，全挂回纯色。
+
+    @staticmethod
+    def _bg_json_get(obj, path):
+        """按 (key, index, key...) 从 JSON 里取一个 http(s) 字符串。"""
+        cur = obj
+        for key in path:
+            if isinstance(key, int):
+                if not isinstance(cur, list) or len(cur) <= key:
+                    return None
+                cur = cur[key]
+            else:
+                if not isinstance(cur, dict):
+                    return None
+                cur = cur.get(key)
+            if cur is None:
+                return None
+        if isinstance(cur, str) and cur.startswith("http"):
+            return cur
+        return None
+
+    async def _bg_fetch_json(self, url: str, path) -> str:
+        """取 JSON 源里的图片直链；任何失败都返回空串（绝不抛）。"""
+        if not _HAS_AIOHTTP:
+            return ""
+        try:
+            timeout = aiohttp.ClientTimeout(total=BG_FETCH_TIMEOUT)
+            headers = {"User-Agent": BG_UA, "Accept": "application/json,*/*"}
+            proxy = _bg_proxy_url()
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+                async with sess.get(url, proxy=proxy) as resp:
+                    if resp.status != 200:
+                        return ""
+                    data = await resp.json(content_type=None)
+            return self._bg_json_get(data, path) or ""
+        except Exception as e:  # noqa: BLE001
+            if self.debug_log:
+                logger.debug(f"[token_stats] 背景源 {urlparse(url).netloc} 解析失败: {e}")
+            return ""
+
+    def _bg_chain(self, r18: bool = False):
+        """候选源列表（含降级顺序）。
+
+        · 指定了 bg_source：该源排最前，其余仍作为降级（保证"有图"优先于"只用某个源"）。
+        · R18：先用 R18 源，全挂再退普通图（普通图对任何会话都安全）。
+        """
+        img = [("image", sid, url) for sid, _n, url in BG_IMAGE_SOURCES]
+        js = [("json", sid, url, path) for sid, _n, url, path in BG_JSON_SOURCES]
+        chain = (js + img) if r18 else img
+        want = (self.bg_source or "auto").strip().lower()
+        if want and want != "auto":
+            head = [c for c in chain if c[1] == want]
+            if not head and want in {c[1] for c in js}:
+                # 显式选了 R18 源但当前会话不允许 R18 ⇒ 仍然只用普通图
+                head = []
+            if head:
+                chain = head + [c for c in chain if c[1] != want]
+        # 去重（保持顺序）
+        seen, out = set(), []
+        for c in chain:
+            if c[1] in seen:
+                continue
+            seen.add(c[1])
+            out.append(c)
+        return out
+
+    async def _bg_resolve_one(self, cand) -> str:
+        if cand[0] == "image":
+            return cand[2]
+        return await self._bg_fetch_json(cand[2], cand[3])
+
+    def _bg_seed_pool(self, key: str, r18: bool) -> list[str]:
+        """图片直出源是即时可用 URL：首次访问直接铺满池子（零网络开销）。"""
+        if key == "sfw":
+            return [c[2] for c in self._bg_chain(False) if c[0] == "image"]
+        return []
+
+    async def _bg_pick(self, *, r18: bool = False, index=None) -> str:
+        """挑一张背景图直链。池子有货就直接给（零延迟），没有才解析。
+
+        index=None 时随机取（首屏用）；给具体值时按下标取（前端失败重试时换源用）。
+        """
+        key = "r18" if r18 else "sfw"
+        now = time.time()
+        stale = (now - self._bg_pool_at.get(key, 0.0)) > BG_POOL_TTL
+        async with self._bg_lock:
+            pool = list(self._bg_pool.get(key) or [])
+            if not pool or stale:
+                seed = self._bg_seed_pool(key, r18)
+                if seed:
+                    pool = seed
+                    self._bg_pool[key] = seed
+                    self._bg_pool_at[key] = now
+        if pool:
+            if index is None:
+                return pool[random.randrange(len(pool))]
+            return pool[index % len(pool)]
+
+        # 池子空（R18 首次 / 直出源被清空）⇒ 现场解析一个
+        url = ""
+        for cand in self._bg_chain(r18):
+            url = await self._bg_resolve_one(cand)
+            if url:
+                break
+        if url:
+            async with self._bg_lock:
+                lst = self._bg_pool.setdefault(key, [])
+                if url not in lst:
+                    lst.append(url)
+                    del lst[:-BG_POOL_MAX]
+                self._bg_pool_at[key] = now
+            self._bg_prefetch(key, r18)
+        return url
+
+    def _bg_prefetch(self, key: str, r18: bool) -> None:
+        """后台补池（不阻塞本次响应）。并发去重，失败静默。"""
+        if key in self._bg_refilling:
+            return
+        self._bg_refilling.add(key)
+
+        async def _warm():
+            try:
+                for _ in range(2):
+                    url = ""
+                    for cand in self._bg_chain(r18):
+                        url = await self._bg_resolve_one(cand)
+                        if url:
+                            break
+                    if not url:
+                        break
+                    async with self._bg_lock:
+                        lst = self._bg_pool.setdefault(key, [])
+                        if url not in lst:
+                            lst.append(url)
+                            del lst[:-BG_POOL_MAX]
+                        self._bg_pool_at[key] = time.time()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._bg_refilling.discard(key)
+
+        try:
+            asyncio.ensure_future(_warm())
+        except Exception:  # noqa: BLE001
+            self._bg_refilling.discard(key)
+
+    def _r18_allowed_for(self, sid) -> bool:
+        """会话是否允许 R18 背景：总开关 + 白名单前缀匹配，缺一不可。"""
+        if not self.bg_r18_enabled or not self.bg_r18_sessions or not sid:
+            return False
+        sid = str(sid)
+        return any(sid == p or sid.startswith(p) for p in self.bg_r18_sessions)
+
+    def _custom_bg_data_uri(self) -> str:
         try:
             p = self._data_dir / "bg_custom.jpg"
             if p.exists() and p.stat().st_size > 0:
                 return "data:image/jpeg;base64," + base64.b64encode(p.read_bytes()).decode()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
-        return "https://image.astrdark.cyou/random?type=img&dir=image&orientation=auto&t=" + str(int(time.time()))
+        return ""
+
+    async def _render_bg_url(self, sid=None) -> str:
+        """渲染图背景：自定义图（内联，不依赖外网）优先；否则按会话权限选在线图源。
+
+        返回空串 = 纯色背景（渲染链路会跳过 <img class="bg">，不会等超时）。
+        """
+        custom = self._custom_bg_data_uri()
+        if custom:
+            return custom
+        if not self.bg_enabled:
+            return ""
+        return await self._bg_pick(r18=self._r18_allowed_for(sid))
 
     def _render_spark_svg(self, vols) -> str:
         """迷你走势线（与 WebUI sparkHtml 一致：44x26 折线+面积）"""
@@ -2894,7 +3126,8 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                     bits.append(f'<span class="pts">{amt:,.4f}</span>')
         return " + ".join(bits) if bits else '<span class="cost">—</span>'
 
-    def _build_summary_html(self, range_key: str = "", sess_name: str = "") -> str:
+    def _build_summary_html(self, range_key: str = "", sess_name: str = "",
+                            bg_url: str | None = None) -> str:
         """构建概览首页完整 HTML（对齐 WebUI 概览页：快照栏 + 五范围卡 + 错误卡 + 按天历史 + 今日小时）。
         数据全部来自插件内存聚合（与 /stats、/history 同源），不依赖 WebUI 前端。
         sess_name：会话显示名（由调用方在 async 上下文 await _resolve_sid_name 后传入）。"""
@@ -3006,7 +3239,9 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                     bal_bits.append(f'<span class="bal-bad">● {_esc(name)} 探测失败</span>')
             bal_html = '<div class="bal">' + "".join(bal_bits) + '</div>' if bal_bits else ""
 
-        bg = self._render_bg_url()
+        # bg_url 由 _summary_html_safe 预先解析好（含自定义图/R18 权限）；
+        # None = 旧调用路径，退回最近一次结果，绝不在同步函数里发网络请求。
+        bg = self._bg_last if bg_url is None else bg_url
         bg_layer = ""
         if bg:
             bg_layer = f'<img class="bg" src="{_esc(bg)}" alt="">'
@@ -3094,7 +3329,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     sess_name = await self._resolve_sid_name(self._sess["sid"])
                 except Exception:
                     sess_name = ""
-            png = await self._render_summary_png(range_key, sess_name=sess_name)
+            png = await self._render_summary_png(range_key, sess_name=sess_name, sid=sid)
             # 直发图片：偶发网络/适配器抖动重试一次（图已经渲染好了，白丢太可惜）
             try:
                 await self.ctx.send_message_chain(sid, MessageChain([Image(image=str(png))]))
@@ -4116,6 +4351,46 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             sources.append(item)
         return {"interval": max(60, self.balance_interval), "unit": self.balance_unit, "sources": sources}
 
+    @register.api(method="GET", path="/bg-config", auth=True)
+    async def api_bg_config(self):
+        """背景能力与参数：前端据此决定是否显示 R18 开关、轮换间隔。"""
+        return {
+            "enabled": self.bg_enabled,
+            "r18_allowed": self.bg_r18_enabled,
+            "interval": self.bg_interval,
+            "source": self.bg_source,
+            "sources": [{"id": s[0], "name": s[1]} for s in BG_IMAGE_SOURCES],
+        }
+
+    @register.api(method="GET", path="/bg-random", auth=True)
+    async def api_bg_random(self, request: Request):
+        """随机背景图：302 到图源直链（浏览器加载，不占服务端带宽）。
+
+        `n` 是前端失败重试计数，用于换下一个源；`r18=1` 需插件配置允许。
+        """
+        q = request.query_params
+        r18 = str(q.get("r18", "")).lower() in ("1", "true", "yes")
+        try:
+            n = max(0, int(q.get("n", "0") or 0))
+        except Exception:
+            n = 0
+        if not self.bg_enabled:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        url = await self._bg_pick(
+            r18=(r18 and self.bg_r18_enabled),
+            index=(None if n == 0 else n - 1),
+        )
+        if not url:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        return RedirectResponse(
+            url,
+            status_code=302,
+            headers={
+                "Cache-Control": "no-store, max-age=0",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
     @register.api(method="POST", path="/bg-sync", auth=True)
     async def api_bg_sync(self, request: Request):
         """前端把自定义背景图（data URL）同步到服务端，供渲染图模式使用。
@@ -4546,11 +4821,11 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
 
     # ── WebUI 侧边栏页面 ──
 
-    @register.page("/stats", auth=True, menu=PageMenu(label={"zh": "Token 用量"}, icon="DataLine"))
+    @register.page("/stats", auth=True, menu=PageMenu(label={"zh": "Token 用量"}, icon="assets/menu.svg"))
     def page_stats(self):
         return PluginPage.from_html(_DASHBOARD_HTML)
 
-    @register.page("/stats-widget", auth=True, menu=PageMenu(label={"zh": "Token 挂件"}, icon="Desktop"))
+    @register.page("/stats-widget", auth=True, menu=PageMenu(label={"zh": "Token 挂件"}, icon="assets/menu-widget.svg"))
     def page_stats_widget(self):
         if not self.enable_widget:
             return PluginPage.from_html(
@@ -4592,9 +4867,18 @@ body::before{content:'';position:fixed;inset:0;background-image:var(--userbg,non
 body.hasbg::before{opacity:1;box-shadow:inset 0 0 0 9999px rgba(11,18,32,.45)}
 #app{position:relative;z-index:1}
 @media (prefers-reduced-motion: reduce){body::before{transition:none!important}}
-#skinBtn,#bgBtn{position:fixed;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:rgba(30,41,59,.7);color:var(--dim);cursor:pointer;font-size:16px;z-index:999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)}
+#skinBtn,#bgBtn,#r18Btn{position:fixed;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:rgba(30,41,59,.7);color:var(--dim);cursor:pointer;z-index:999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);transition:color .15s,border-color .15s,background .15s}
 #bgBtn{right:56px}
-#skinBtn:hover,#bgBtn:hover{color:var(--fg);border-color:var(--acc)}
+#r18Btn{right:98px;display:none}
+#skinBtn:hover,#bgBtn:hover,#r18Btn:hover{color:var(--fg);border-color:var(--acc)}
+#skinBtn.on{color:var(--acc);border-color:rgba(56,189,248,.55)}
+#r18Btn.on{color:var(--warn);border-color:rgba(251,191,36,.55);background:rgba(251,191,36,.12)}
+.ico{width:17px;height:17px;display:block;pointer-events:none}
+.ico-off{display:none}
+#skinBtn.off .ico-on{display:none}
+#skinBtn.off .ico-off{display:block}
+#skinBtn.off{color:var(--dim)}
+.ti{width:11px;height:11px;display:inline-block;vertical-align:-1px;margin:0 1px}
 .sw{position:relative;display:inline-block;width:34px;height:18px;vertical-align:middle;cursor:pointer}
 .sw input{opacity:0;width:0;height:0}
 .sw i{position:absolute;inset:0;background:#334155;border-radius:999px;transition:.2s}
@@ -4669,8 +4953,18 @@ tr.cur td{background:rgba(52,211,153,.07)}
 </style>
 </head>
 <body>
-<button id="skinBtn" title="随机背景开关">👕</button>
-<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除">🖼</button>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<symbol id="i-spark" viewBox="0 0 24 24"><path d="M11.4 3.3l1.55 4.05 4.05 1.55-4.05 1.55L11.4 14.5 9.85 10.45 5.8 8.9l4.05-1.55z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M18.1 14.4l.85 2.05 2.05.85-2.05.85-.85 2.05-.85-2.05-2.05-.85 2.05-.85z" fill="currentColor"/></symbol>
+<symbol id="i-slash" viewBox="0 0 24 24"><path d="M5.2 18.8L18.8 5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="i-image" viewBox="0 0 24 24"><rect x="3.4" y="4.8" width="17.2" height="14.4" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8.7" cy="9.7" r="1.45" fill="currentColor"/><path d="M4.6 17.3l4.5-4.2 3.1 2.85 3.3-3.55 4.1 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-18" viewBox="0 0 24 24"><rect x="2.8" y="5.8" width="18.4" height="12.4" rx="3.6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="12" y="15.2" text-anchor="middle" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="7.6" font-weight="700" fill="currentColor" letter-spacing=".2">18+</text></symbol>
+<symbol id="i-cam" viewBox="0 0 24 24"><path d="M4 8.6h3.1l1.4-2.1h7l1.4 2.1H20v9.6H4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="13.2" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="M9.2 3.9h5.6l-.75 4.9 3.15 2.45-.55 1.5H13v6.1l-1 1.5-1-1.5v-6.1H6.35l-.55-1.5L8.95 8.8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+<symbol id="i-pop" viewBox="0 0 24 24"><rect x="3.4" y="7.4" width="11.4" height="11.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.4 3.8h9.8v9.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.2 3.8l-7.4 7.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+</defs></svg>
+<button id="r18Btn" title="R18 图源：关（点击开启）"><svg class="ico"><use href="#i-18"/></svg></button>
+<button id="skinBtn" title="随机背景：开（点击关闭）"><svg class="ico ico-on"><use href="#i-spark"/></svg><svg class="ico ico-off"><use href="#i-spark"/><use href="#i-slash"/></svg></button>
+<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除"><svg class="ico"><use href="#i-image"/></svg></button>
 <div id="app">
 <h1><span class="dot" id="dot"></span>Token 用量统计</h1>
 <div class="sub" id="sub">加载中…</div>
@@ -5518,34 +5812,58 @@ document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) loadOv(
 
 loadOv();
 setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
-// 随机背景（默认开，右下角 👕 点击关闭）+ 自定义背景池（🖼 单击选图、双击清除；与挂件共享 localStorage）
+// 随机背景：多图源自动降级（服务端 /bg-random 选源）+ 自定义背景池（与挂件共享 localStorage）
 (function(){
-  const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg';
-  let bgTimer = null;
+  const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg', R18_KEY = 'tsWidgetR18';
+  let bgTimer = null, bgTry = 0;
+  // 服务端配置：是否允许 R18、轮换间隔（改配置后刷新页面即生效，无需重启）
+  let bgCfg = {enabled:true, r18_allowed:false, interval:60};
   const customPool = ()=>{ try{ return JSON.parse(localStorage.getItem(CBG_KEY)||'[]'); }catch(e){ return []; } };
+  const r18On = ()=> bgCfg.r18_allowed && localStorage.getItem(R18_KEY) === '1';
   // 经 body::before 叠层绘制（400ms 淡入过渡）
   const paintBg = url => {
     document.body.style.setProperty('--userbg', url ? 'url("'+url+'")' : 'none');
     document.body.classList.toggle('hasbg', !!url);
   };
+  const setSkinIcon = on => {
+    const b = $('#skinBtn'); if(!b) return;
+    b.classList.toggle('off', !on);
+    b.title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）';
+  };
+  const syncR18Btn = ()=>{
+    const b = $('#r18Btn'); if(!b) return;
+    b.style.display = bgCfg.r18_allowed ? 'flex' : 'none';
+    b.classList.toggle('on', r18On());
+    b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
+  };
+  // 在线图：/bg-random 302 到具体图源；加载失败就换下一个源（n 递增），4 次仍失败 → 纯色
+  const loadOnline = ()=>{
+    const img = new Image();
+    img.onload = ()=>{ bgTry = 0; paintBg(img.src); setSkinIcon(true); };
+    img.onerror = ()=>{
+      if(bgTry < 4){ bgTry++; loadOnline(); return; }
+      bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
+    };
+    img.src = API + '/bg-random?t=' + Date.now() + '&n=' + bgTry + (r18On() ? '&r18=1' : '');
+  };
+  const rotate = (fn, sec)=>{
+    if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
+    const s = Number(sec) > 0 ? Math.max(15, Number(sec)) : 0;
+    if(s) bgTimer = setInterval(()=>{ if(!document.hidden) fn(); }, s * 1000);
+  };
   const applyBg = on => {
-    clearInterval(bgTimer); bgTimer = null;
+    if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
     document.body.classList.toggle('bg-on', on);
     if(!on){ paintBg(''); return; }
     const pool = customPool();
     if(pool.length){
-      // 自定义池：加载随机选一张 + 每 60s 随机轮换
-      paintBg(pool[Math.floor(Math.random()*pool.length)]);
-      bgTimer = setInterval(()=>{
-        const p = customPool();
-        if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]);
-      }, 60000);
+      // 自定义池：随机一张 + 按配置间隔轮换
+      const pick = ()=> pool[Math.floor(Math.random()*pool.length)];
+      paintBg(pick());
+      rotate(()=>{ const p = customPool(); if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]); }, bgCfg.interval);
     } else {
-      // 线上随机图；加载失败静默回退
-      const img = new Image();
-      img.onload = ()=>paintBg(img.src);
-      img.onerror = ()=>{ paintBg(''); document.body.classList.remove('bg-on'); };
-      img.src = 'https://image.astrdark.cyou/random?type=img&dir=image&orientation=auto&t=' + Date.now();
+      bgTry = 0; loadOnline();
+      rotate(loadOnline, bgCfg.interval);
     }
   };
   const toast = msg => {
@@ -5561,7 +5879,6 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     clearTimeout(t._tm);
     t._tm = setTimeout(()=>{ t.style.opacity = '0'; }, 1600);
   };
-  const syncIcon = on => { $('#skinBtn').textContent = on ? '👕' : '🚫'; $('#skinBtn').title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）'; };
   // 自定义背景：选 1-10 张图，canvas 压缩（长边≤1280 JPEG q0.8，超限降档 960/q0.7 再逐张减少）存 localStorage
   const compressImg = (file, maxSide, q) => new Promise((res, rej)=>{
     const r = new FileReader();
@@ -5627,14 +5944,31 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     syncBgToServer('');
     toast('已清除自定义背景，恢复线上随机图');
   };
+  // 先按本地状态立即上色（避免闪白），再拉服务端配置细化（R18 按钮 / 轮换间隔）
   applyBg(bgOn());
-  syncIcon(bgOn());
+  setSkinIcon(bgOn());
+  syncR18Btn();
+  fetch(API+'/bg-config', {cache:'no-store'}).then(r=>r.json()).then(c=>{
+    if(c && typeof c === 'object'){ bgCfg = Object.assign(bgCfg, c); }
+    syncR18Btn();
+    applyBg(bgOn());
+    setSkinIcon(bgOn());
+  }).catch(()=>{});
   $('#skinBtn').onclick = ()=>{
     const now = bgOn();
     localStorage.setItem(BG_KEY, now ? '0' : '1');
     applyBg(!now);
-    syncIcon(!now);
+    setSkinIcon(!now);
     toast('随机背景：' + (!now ? '开' : '关'));
+  };
+  const r18Btn = $('#r18Btn');
+  if(r18Btn) r18Btn.onclick = ()=>{
+    if(!bgCfg.r18_allowed) return;
+    const next = !r18On();
+    localStorage.setItem(R18_KEY, next ? '1' : '0');
+    syncR18Btn();
+    if(bgOn()){ applyBg(true); setSkinIcon(true); }
+    toast(next ? 'R18 图源：开' : 'R18 图源：关');
   };
 })();
 
@@ -5672,13 +6006,13 @@ function renderAlert(){
     const win = (r.time_start||r.time_end||r.time_window)?` · 时段 <b>${aesc(r.time_start||'00:00')}${r.time_window?'+'+aesc(r.time_window)+'min':''}${r.time_end?'~'+aesc(r.time_end):''}</b>`:'';
     const cd = (r.max_alerts&&r.max_alerts>1)?` · 连续提醒 <b>${r.max_alerts}次/${r.alert_interval||300}s</b>`:'';
     const trg = r.trigger==='step' ? ` · 每新增 <b>${r.threshold}</b> 提醒一次` : '';
-    const img = (r.mode==='llm'?r.llm_send_image:r.send_image)?' · 📷 补发概况图':'';
+    const img = (r.mode==='llm'?r.llm_send_image:r.send_image)?' · <svg class="ti"><use href="#i-cam"/></svg> 补发概况图':'';
     const fired = ALERT.fired[r.id]?`<span style="color:var(--ok);font-size:11px;background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);padding:2px 8px;border-radius:6px">已触发 ${aesc(ALERT.fired[r.id])}</span>`:'';
     const dnames = (r.deliveries||[]).map(id=>{const d=ALERT.deliveries.find(x=>x.id===id);return d?(d.enabled?d.name:`<span style="color:var(--dim);text-decoration:line-through">${d.name}</span>`):id}).join('、')||'<span style="color:var(--err)">未配置投递</span>';
     return `<div style="background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px;${r.enabled?'':'opacity:.5'}">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <span style="font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600;color:${ALERT_TAG[r.type]};background:${ALERT_TAG[r.type]}22;border:1px solid ${ALERT_TAG[r.type]}44">${t}</span>
-        <span style="font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600;color:${r.mode==='llm'?'#fbbf24':'#34d399'};background:${r.mode==='llm'?'rgba(251,191,36,.12)':'rgba(52,211,153,.12)'};border:1px solid ${r.mode==='llm'?'rgba(251,191,36,.3)':'rgba(52,211,153,.3)'}">${r.mode==='llm'?'🤖 发给 LLM':'⚡ 机械直发'}</span>
+        <span style="font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600;color:${r.mode==='llm'?'#fbbf24':'#34d399'};background:${r.mode==='llm'?'rgba(251,191,36,.12)':'rgba(52,211,153,.12)'};border:1px solid ${r.mode==='llm'?'rgba(251,191,36,.3)':'rgba(52,211,153,.3)'}">${r.mode==='llm'?'发给 LLM':'机械直发'}</span>
         <label class="sw" title="${r.enabled?'停用该规则':'启用该规则'}"><input type="checkbox" ${r.enabled?'checked':''} onchange="alertToggle('${r.id}',this.checked)"><i></i></label>
         <span style="font-weight:600;font-size:13px">${aesc(r.name||r.id)}</span>
         ${fired}
@@ -5725,7 +6059,7 @@ async function saveAlertConfig(){
     const r = await fetch(API+'/alert-config', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({deliveries: ALERT.deliveries, rules: ALERT.rules})});
     const d = await r.json();
-    if(d.ok){ toast('配置已保存 ✓'); return true; }
+    if(d.ok){ toast('配置已保存'); return true; }
     toast('保存失败: '+(d.msg||'未知错误')); return false;
   }catch(e){ toast('保存失败: '+e); return false; }
 }
@@ -5817,10 +6151,10 @@ function alertEditRule(id){
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
       <div style="margin-bottom:12px"><label style="font-size:12px;color:var(--dim);font-weight:600">机械直发话语（direct 模式）</label>
-        <textarea id="ar_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="⚠️ {name} 余额仅剩 {value} {unit}，阈值 {threshold}">${r?aesc(r.message||''):''}</textarea>
+        <textarea id="ar_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="{name} 余额仅剩 {value} {unit}，阈值 {threshold}">${r?aesc(r.message||''):''}</textarea>
         <div style="color:var(--dim);font-size:11px;margin-top:4px">可用：<code>{name}</code> 目标名 · <code>{value}</code> 当前值 · <code>{unit}</code> 单位 · <code>{threshold}</code> 阈值 · <code>{type}</code> 类型</div></div>
       <div id="ar_llm_msg_row" style="margin-bottom:12px;display:${mode==='llm'?'':'none'}"><label style="font-size:12px;color:var(--dim);font-weight:600">LLM 提醒素材（llm 模式，bot 感知后主动告知用户）</label>
-        <textarea id="ar_llm_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="⚠️ {name} 余额仅剩 {value} {unit}。请告知用户情况">${r?aesc(r.llm_message||''):''}</textarea>
+        <textarea id="ar_llm_message" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:12px;margin-top:4px;resize:vertical;min-height:52px;font-family:monospace" placeholder="{name} 余额仅剩 {value} {unit}。请告知用户情况">${r?aesc(r.llm_message||''):''}</textarea>
         <div style="color:var(--dim);font-size:11px;margin-top:4px">留空=默认「…请告知用户情况」；可用占位符同上</div></div>
       <div style="margin-bottom:12px"><label style="font-size:12px;color:var(--dim);font-weight:600">最大连续提醒次数</label>
         <input id="ar_max_alerts" type="number" min="1" value="${r?(r.max_alerts!=null?r.max_alerts:1):1}" style="width:100%;background:var(--inset);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:8px 10px;font-size:13px;margin-top:4px">
@@ -5927,7 +6261,7 @@ function alertPreview(){
   const unit = type==='balance'?'元':(type==='token'?'tokens':'元');
   const isLlm = document.querySelector('input[name=ar_mode]:checked').value==='llm';
   const msg = (isLlm ? $('#ar_llm_message').value.trim() : $('#ar_message').value.trim())
-    || `⚠️ ${ALERT_TYPE[type]}预警：${target} 已达 {value} {unit}` + (isLlm?'。请告知用户情况':'');
+    || `${ALERT_TYPE[type]}预警：${target} 已达 {value} {unit}` + (isLlm?'。请告知用户情况':'');
   const pv = msg.replace(/\{name\}/g,target).replace(/\{value\}/g,thDisp).replace(/\{unit\}/g,unit)
     .replace(/\{threshold\}/g,thDisp).replace(/\{type\}/g,ALERT_TYPE[type]).replace(/\{target\}/g,target);
   $('#ar_preview').textContent = pv;
@@ -6022,6 +6356,11 @@ body.hasbg::before{opacity:1}
 @media (prefers-reduced-motion: reduce){ #w,#w.ball,#skinBtn{backdrop-filter:none!important;-webkit-backdrop-filter:none!important} *{transition:none!important;animation:none!important} body::before{transition:none!important} }
 #skinBtn,#bgBtn{position:fixed;right:10px;bottom:10px;width:28px;height:28px;border-radius:50%;border:1px solid #334155;background:rgba(30,41,59,.7);color:#94a3b8;cursor:pointer;font-size:14px;z-index:9999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)}
 #bgBtn{right:46px}
+.wico{width:14px;height:14px;display:block;pointer-events:none;flex:none}
+.wico-off{display:none}
+#skinBtn.off .wico-on{display:none}
+#skinBtn.off .wico-off{display:block}
+.hbtn .wico{width:13px;height:13px}
 #skinBtn:hover,#bgBtn:hover{color:#e2e8f0;border-color:#38bdf8}
 #w{position:fixed;left:16px;top:16px;width:300px;background:var(--bg);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.45);backdrop-filter:blur(8px);user-select:none;z-index:9999}
 #w.ball{width:56px;height:56px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:move;background:var(--bg);box-shadow:0 6px 20px rgba(0,0,0,.45);border:1px solid var(--line)}
@@ -6052,14 +6391,21 @@ body.grabbing,body.grabbing *{cursor:grabbing!important}
 </style>
 </head>
 <body>
-<button id="skinBtn" title="随机背景开关">👕</button>
-<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除">🖼</button>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<symbol id="i-spark" viewBox="0 0 24 24"><path d="M11.4 3.3l1.55 4.05 4.05 1.55-4.05 1.55L11.4 14.5 9.85 10.45 5.8 8.9l4.05-1.55z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M18.1 14.4l.85 2.05 2.05.85-2.05.85-.85 2.05-.85-2.05-2.05-.85 2.05-.85z" fill="currentColor"/></symbol>
+<symbol id="i-slash" viewBox="0 0 24 24"><path d="M5.2 18.8L18.8 5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="i-image" viewBox="0 0 24 24"><rect x="3.4" y="4.8" width="17.2" height="14.4" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8.7" cy="9.7" r="1.45" fill="currentColor"/><path d="M4.6 17.3l4.5-4.2 3.1 2.85 3.3-3.55 4.1 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="M9.2 3.9h5.6l-.75 4.9 3.15 2.45-.55 1.5H13v6.1l-1 1.5-1-1.5v-6.1H6.35l-.55-1.5L8.95 8.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+<symbol id="i-pop" viewBox="0 0 24 24"><rect x="3.4" y="7.4" width="11.4" height="11.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.4 3.8h9.8v9.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.2 3.8l-7.4 7.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+</defs></svg>
+<button id="skinBtn" title="随机背景：开（点击关闭）"><svg class="wico wico-on"><use href="#i-spark"/></svg><svg class="wico wico-off"><use href="#i-spark"/><use href="#i-slash"/></svg></button>
+<button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除"><svg class="wico"><use href="#i-image"/></svg></button>
 <div id="w">
   <div class="head" id="hd">
     <span class="dot" id="dot"></span>
     <span class="t" id="title">Token 挂件</span>
-    <button class="hbtn" id="pip" title="置顶浮窗（PiP）" style="display:none">📌</button>
-    <button class="hbtn" id="pop" title="独立小窗">⧉</button>
+    <button class="hbtn" id="pip" title="置顶浮窗（PiP）" style="display:none"><svg class="wico"><use href="#i-pin"/></svg></button>
+    <button class="hbtn" id="pop" title="独立小窗"><svg class="wico"><use href="#i-pop"/></svg></button>
     <button class="hbtn" id="fold" title="折叠">—</button>
   </div>
   <div class="body" id="body">
@@ -6160,9 +6506,11 @@ async function refresh(){
 refresh();
 setInterval(()=>{ if(!document.hidden) refresh(); }, 5000);
 document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refresh(); });
-// 随机背景（默认开，右下角 👕 点击关闭）+ 自定义背景池（🖼 单击选图、双击清除；localStorage 共享，PiP 同步）
-const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg';
-let bgTimer = null;
+// 随机背景：多图源自动降级（服务端 /bg-random 选源）+ 自定义背景池（localStorage 共享，PiP 同步）
+const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg', R18_KEY = 'tsWidgetR18';
+let bgTimer = null, bgTry = 0;
+let bgCfg = {enabled:true, r18_allowed:false, interval:60};
+const r18On = ()=> bgCfg.r18_allowed && localStorage.getItem(R18_KEY) === '1';
 const customPool = ()=>{ try{ return JSON.parse(localStorage.getItem(CBG_KEY)||'[]'); }catch(e){ return []; } };
 // 经 body::before 叠层绘制（400ms 淡入过渡），PiP 活动窗口同步
 function paintBg(url){
@@ -6175,30 +6523,46 @@ function paintBg(url){
     pb.classList.toggle('hasbg', !!url);
   }
 }
+function loadOnlineBg(){
+  const img = new Image();
+  img.onload = ()=>{ bgTry = 0; paintBg(img.src); setSkinIcon(true); };
+  img.onerror = ()=>{
+    if(bgTry < 4){ bgTry++; loadOnlineBg(); return; }
+    bgTry = 0; paintBg('');
+  };
+  img.src = API + '/bg-random?t=' + Date.now() + '&n=' + bgTry + (r18On() ? '&r18=1' : '');
+}
+function setSkinIcon(on){
+  const b = $('#skinBtn'); if(!b) return;
+  b.classList.toggle('off', !on);
+  b.title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）';
+}
+function rotateBg(fn, sec){
+  if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
+  const v = Number(sec) > 0 ? Math.max(15, Number(sec)) : 0;
+  if(v) bgTimer = setInterval(fn, v * 1000);
+}
 function applyBg(on){
-  clearInterval(bgTimer); bgTimer = null;
+  if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
   if(!on){ paintBg(''); return; }
   const pool = customPool();
   if(pool.length){
-    // 自定义池：加载随机选一张 + 每 60s 随机轮换
-    paintBg(pool[Math.floor(Math.random()*pool.length)]);
-    bgTimer = setInterval(()=>{
-      const p = customPool();
-      if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]);
-    }, 60000);
+    // 自定义池：随机一张 + 按配置间隔轮换
+    const pick = ()=> pool[Math.floor(Math.random()*pool.length)];
+    paintBg(pick());
+    rotateBg(()=>{ const p = customPool(); if(p.length) paintBg(p[Math.floor(Math.random()*p.length)]); }, bgCfg.interval);
   } else {
-    // 线上随机图；加载失败静默回退
-    const img = new Image();
-    img.onload = ()=>paintBg(img.src);
-    img.onerror = ()=>paintBg('');
-    img.src = 'https://image.astrdark.cyou/random?type=img&dir=image&orientation=auto&t=' + Date.now();
+    bgTry = 0; loadOnlineBg();
+    rotateBg(()=>{ if(!document.hidden) loadOnlineBg(); }, bgCfg.interval);
   }
 }
 (function(){
-  const syncIcon = on => { $('#skinBtn').textContent = on ? '👕' : '🚫'; $('#skinBtn').title = on ? '随机背景：开（点击关闭）' : '随机背景：关（点击开启）'; };
+  const syncIcon = on => setSkinIcon(on);
   const bgOn = localStorage.getItem(BG_KEY) !== '0';
   applyBg(bgOn);
   syncIcon(bgOn);
+  // 拉一次服务端配置：是否允许 R18 / 轮换间隔（改配置后刷新即生效）
+  try{ fetch(API+'/bg-config', {cache:'no-store'}).then(r=>r.json()).then(c=>{ if(c && typeof c==='object'){ bgCfg = Object.assign(bgCfg, c); } applyBg(bgOn); syncIcon(bgOn); }).catch(()=>{}); }catch(e){}
   $('#skinBtn').onclick = ()=>{
     const now = localStorage.getItem(BG_KEY) !== '0';
     localStorage.setItem(BG_KEY, now ? '0' : '1');
@@ -6375,7 +6739,7 @@ async function openPip(){
     document.body.appendChild(wEl);
   }, {once:true});
 }
-// 📌：浏览器支持即显示。侧边栏模式直接在当前 iframe 调 PiP（成功即一步到位，浮窗归属主标签页）；
+// 置顶：浏览器支持即显示。侧边栏模式直接在当前 iframe 调 PiP（成功即一步到位，浮窗归属主标签页）；
 // 被 SecurityError/NotAllowedError 拒绝时回退：toast 提示并自动弹出独立小窗；弹窗模式保持手动点
 if('documentPictureInPicture' in window){
   w$('#pip').style.display = '';
@@ -6384,7 +6748,7 @@ if('documentPictureInPicture' in window){
       await openPip();
     }catch(e){
       if(!IS_POP){
-        toast('无法直接置顶：需先弹出独立小窗，已为你打开，请在小窗中点 📌');
+        toast('无法直接置顶：需先弹出独立小窗，已为你打开，请在小窗中点置顶按钮');
         openPop();
       }
       /* 弹窗模式下失败（含用户取消）静默 */

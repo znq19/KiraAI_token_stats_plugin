@@ -346,6 +346,51 @@
    }
   }
  },
+ "section_background": {
+  "type": "section",
+  "name": "背景",
+  "collapsed": true,
+  "fields": {
+   "enable_online_bg": {
+    "type": "switch",
+    "name": "启用在线随机背景",
+    "default": true,
+    "hint": "看板与挂件默认显示随机二次元背景图。关闭后为纯色（仍可用右下角图片按钮自行上传本地图，最多 10 张，60 秒轮换）。"
+   },
+   "bg_source": {
+    "type": "string",
+    "name": "图源策略",
+    "default": "auto",
+    "options": [
+     "auto",
+     "alcy",
+     "r10086",
+     "loliapi",
+     "picre"
+    ],
+    "hint": "auto=自动（按实测延迟从快到慢依次降级）；alcy=樱道 t.alcy.cc（最快）；r10086=樱道图库；loliapi=loliapi.com；picre=pic.re（海外）。任一源失败会自动换下一个，全部失败回退纯色。"
+   },
+   "refresh_seconds": {
+    "type": "integer",
+    "name": "轮换间隔（秒）",
+    "default": 60,
+    "hint": "背景图换一张的间隔，建议 60–600 秒；0 = 不自动轮换（每次加载页面换一张）。"
+   },
+   "enable_r18": {
+    "type": "switch",
+    "name": "允许 R18 图源",
+    "default": false,
+    "hint": "默认关闭。开启后：WebUI 看板右下角会出现 R18 开关（仅管理员可见，默认关闭、记忆在本机）；bot 渲染图只对下面白名单里的会话生效。R18 源为 lolicon / purrbot / nekos.life，图片来自各自的 CDN。"
+   },
+   "r18_sessions": {
+    "type": "string",
+    "name": "R18 会话白名单",
+    "default": "",
+    "placeholder": "每行一个，支持前缀匹配",
+    "hint": "每行一个会话 ID（如 qq:dm:123456 或 qq:gm:987654），按前缀匹配。留空 = 任何会话都不使用 R18 图源（即使上面开关打开）。私聊建议填 dm 会话 ID。"
+   }
+  }
+ },
  "section_advanced": {
   "type": "section",
   "name": "高级设置",

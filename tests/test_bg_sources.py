@@ -1,0 +1,274 @@
+# -*- coding: utf-8 -*-
+"""随机背景图源：链路、降级、R18 权限、接口契约。
+
+不依赖网络（JSON 源用桩），只锁行为：
+  B1 默认链路顺序 = alcy → r10086 → loliapi → picre（按实测延迟）
+  B2 指定源排最前，其余仍作降级
+  B3 R18 链路 = JSON 源在前，普通图垫底（永不把普通图当 R18 用）
+  B4 池子命中时零网络调用；index=None 随机、给值按位取（失败重试换源）
+  B5 R18 需要「总开关 + 会话白名单前缀匹配」，缺一不可
+  B6 /bg-random：正常 302、禁用 204、全部源失败 204
+  B7 /bg-config：字段齐全，且不泄露图片直链
+
+Run:
+  KIRA_FW=/path/to/KiraAI python3 tests/test_bg_sources.py
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+
+os.makedirs("/tmp/ts_bg/data", exist_ok=True)
+os.chdir("/tmp/ts_bg")
+
+FW = os.environ.get("KIRA_FW") or os.environ.get("KIRA_FRAMEWORK_PATH")
+if not FW or not os.path.isdir(os.path.join(FW, "core")):
+    print("⚠ [SKIP] 需要 KiraAI 框架源码（设 KIRA_FW=/path/to/KiraAI）")
+    raise SystemExit(0)
+sys.path.insert(0, FW)
+
+# 以包名加载（与框架一致）
+if "plugins" not in sys.modules:
+    import types
+
+    pkg = types.ModuleType("plugins")
+    pkg.__path__ = [str(ROOT.parent)]
+    sys.modules["plugins"] = pkg
+import importlib  # noqa: E402
+import types  # noqa: E402
+
+_alias = "plugins._ts_bg_under_test"
+if _alias not in sys.modules:
+    mod = types.ModuleType(_alias)
+    mod.__path__ = [str(ROOT)]
+    sys.modules[_alias] = mod
+main_mod = importlib.import_module(f"{_alias}.main")
+
+RESULTS = []
+
+
+def check(label, cond, detail=""):
+    RESULTS.append(bool(cond))
+    print(("  PASS  " if cond else "  FAIL  ") + label + ((" — " + str(detail)) if detail else ""))
+
+
+def make_plugin(**bg):
+    cfg = {"section_background": bg} if bg else {}
+    ctx = SimpleNamespace(config=SimpleNamespace(get_config=lambda *a, **k: None))
+    return main_mod.TokenStatsPlugin(ctx, cfg)
+
+
+def filt(chain):
+    return [c[1] for c in chain]
+
+
+class FakeReq:
+    def __init__(self, **q):
+        self.query_params = q
+
+
+def resp_status(resp):
+    return getattr(resp, "status_code", None)
+
+
+def resp_location(resp):
+    return getattr(resp, "headers", {}).get("location", "")
+
+
+def main():
+    # B1 默认链路
+    p = make_plugin()
+    sfw = filt(p._bg_chain(False))
+    check("B1 普通链路顺序 = alcy→r10086→loliapi→picre",
+          sfw == ["alcy", "r10086", "loliapi", "picre"], sfw)
+    check("B1 R18 关闭时链路里没有 JSON 源",
+          all(x not in sfw for x in ("lolicon", "purrbot", "nekos")), sfw)
+
+    # B2 指定源前置
+    p2 = make_plugin(bg_source="loliapi")
+    c2 = filt(p2._bg_chain(False))
+    check("B2 指定源排最前", c2[0] == "loliapi", c2)
+    check("B2 其余源仍保留作降级", set(c2) == set(sfw), c2)
+
+    # B3 R18 链路
+    r18 = filt(p._bg_chain(True))
+    check("B3 R18 链路以 JSON 源开头",
+          r18[:3] == ["lolicon", "purrbot", "nekos"], r18)
+    check("B3 R18 链路末尾仍有普通图兜底",
+          set(sfw).issubset(set(r18)), r18)
+
+    # B4 池子：命中不联网
+    async def b4():
+        p3 = make_plugin()
+        calls = {"n": 0}
+
+        async def fake_fetch(url, path):
+            calls["n"] += 1
+            return "https://cdn.example/x.jpg"
+
+        p3._bg_fetch_json = fake_fetch
+        u1 = await p3._bg_pick()
+        check("B4 普通源零网络（图片直出，浏览器自己加载）", calls["n"] == 0, calls["n"])
+        check("B4 返回的是已知图源 URL", u1 in [c[2] for c in p3._bg_chain(False)], u1)
+        pick = [await p3._bg_pick(index=i) for i in range(4)]
+        check("B4 index 按位取（重试换源）",
+              len(set(pick)) == 4, pick)
+        # R18：第一次解析后进池，第二次不再调用
+        p3.r18 = True
+        u2 = await p3._bg_pick(r18=True)
+        n_after_first = calls["n"]
+        u3 = await p3._bg_pick(r18=True)
+        check("B4 R18 解析一次后走缓存", n_after_first == 1 and calls["n"] == 1,
+              f"first={n_after_first} now={calls['n']}")
+        check("B4 R18 返回 JSON 源解析结果", u2 == "https://cdn.example/x.jpg" and u3 == u2, (u2, u3))
+
+    asyncio.run(b4())
+
+    # B5 R18 权限
+    p4 = make_plugin(enable_r18=False, r18_sessions="qq:dm:1")
+    check("B5 总开关关闭 ⇒ 拒绝", p4._r18_allowed_for("qq:dm:1") is False)
+    p5 = make_plugin(enable_r18=True, r18_sessions="")
+    check("B5 白名单为空 ⇒ 拒绝", p5._r18_allowed_for("qq:dm:1") is False)
+    p6 = make_plugin(enable_r18=True, r18_sessions="qq:dm:1\nqq:gm:99")
+    check("B5 精确命中 ⇒ 允许", p6._r18_allowed_for("qq:dm:1") is True)
+    check("B5 前缀命中 ⇒ 允许", p6._r18_allowed_for("qq:gm:9999") is True)
+    check("B5 未命中 ⇒ 拒绝", p6._r18_allowed_for("qq:gm:1234") is False)
+    check("B5 sid 为空 ⇒ 拒绝", p6._r18_allowed_for(None) is False)
+
+    # B6 /bg-random
+    async def b6():
+        p7 = make_plugin()
+        r = await p7.api_bg_random(FakeReq())
+        check("B6 正常返回 302", resp_status(r) == 302, resp_status(r))
+        loc = resp_location(r)
+        check("B6 302 目标是图源直链",
+              loc.startswith("http"), loc)
+        check("B6 禁止缓存", "no-store" in str(getattr(r, "headers", {})).lower())
+
+        p8 = make_plugin(enable_online_bg=False)
+        r2 = await p8.api_bg_random(FakeReq())
+        check("B6 关闭在线背景 ⇒ 204（前端保持纯色）", resp_status(r2) == 204, resp_status(r2))
+
+        p9 = make_plugin()
+        async def dead(url, path):
+            return ""
+        p9._bg_fetch_json = dead
+        p9._bg_seed_pool = lambda key, r18: []      # 模拟所有源都不可用
+        p9._bg_chain = lambda r18=False: [("json", "x", "http://x", ("a",))]
+        r3 = await p9.api_bg_random(FakeReq())
+        check("B6 全部源失败 ⇒ 204（不抛异常）", resp_status(r3) == 204, resp_status(r3))
+
+    asyncio.run(b6())
+
+    # B7 /bg-config
+    async def b7():
+        p10 = make_plugin(enable_r18=True, refresh_seconds=120)
+        cfg = await p10.api_bg_config()
+        check("B7 字段齐全",
+              set(cfg) >= {"enabled", "r18_allowed", "interval", "source", "sources"}, sorted(cfg))
+        check("B7 间隔/开关透传", cfg["interval"] == 120 and cfg["r18_allowed"] is True, cfg)
+        blob = str(cfg)
+        check("B7 不下发图片直链", "http" not in blob, blob[:120])
+
+    asyncio.run(b7())
+
+    # ── R：渲染链路 ─────────────────────────────────────────
+    async def r_all():
+        import time as _t
+
+        base = Path("/tmp/ts_bg/data")
+        base.mkdir(parents=True, exist_ok=True)
+
+        off = make_plugin(enable_online_bg=False)
+        off._data_dir = base
+        check("R1 关闭在线背景 ⇒ 渲染无背景（纯色，不会等超时）",
+              await off._render_bg_url() == "")
+
+        on = make_plugin()
+        on._data_dir = base
+        png = base / "bg_custom.jpg"
+        png.write_bytes(b"\xff\xd8\xff\xd9")
+        try:
+            uri = await on._render_bg_url()
+            check("R2 自定义背景 ⇒ data URI 内联（渲染不依赖外网）",
+                  uri.startswith("data:image/jpeg;base64,"), uri[:32])
+        finally:
+            png.unlink(missing_ok=True)
+
+        url = await on._render_bg_url()
+        check("R3 在线背景 ⇒ 图源直链", url.startswith("http"), url[:60])
+
+        # R4 热路径（池子命中）不应有任何 await 网络
+        t0 = _t.perf_counter()
+        for _ in range(500):
+            await on._bg_pick()
+        us = (_t.perf_counter() - t0) / 500 * 1e6
+        check(f"R4 热路径开销 {us:.0f}µs/次（< 500µs）", us < 500, f"{us:.0f}µs")
+
+        # R5 R18 只对白名单会话生效
+        gate = make_plugin(enable_r18=True, r18_sessions="qq:dm:42")
+        gate._data_dir = base
+        async def fake_fetch(u, path):
+            return "https://cdn.example/r18.jpg"
+        gate._bg_fetch_json = fake_fetch
+        check("R5 白名单会话渲染走 R18 源",
+              (await gate._render_bg_url("qq:dm:42")).endswith("r18.jpg"))
+        other = await gate._render_bg_url("qq:gm:1")
+        check("R5 非白名单会话仍用普通图", "cdn.example" not in other, other[:50])
+
+    asyncio.run(r_all())
+
+    # ── P：页面与图标静态契约 ────────────────────────────────
+    html = main_mod._DASHBOARD_HTML
+    check("P1 看板不再引用旧图床", "astrdark" not in html)
+    check("P1 看板改用 /bg-random", "'/bg-random?t='" in html or "/bg-random?t=" in html)
+    check("P1 看板有 SVG 图标雪碧图", 'id="i-spark"' in html and 'id="i-image"' in html)
+    emo = [c for c in "👕🖼🚫📷🤖⚡⚠✓⧉📌" if c in html]
+    check("P1 看板无 emoji 图标", not emo, emo)
+    check("P1 R18 按钮默认隐藏（由 /bg-config 决定）",
+          'id="r18Btn"' in html and "display:none" in html)
+
+    whet = main_mod._WIDGET_HTML
+    check("P2 挂件改用 /bg-random", "/bg-random?t=" in whet)
+    check("P2 挂件有 SVG 图标", 'id="i-spark"' in whet and 'id="i-pin"' in whet)
+    emo2 = [c for c in "👕🖼🚫📷🤖⚡⚠✓⧉📌" if c in whet]
+    check("P2 挂件无 emoji 图标", not emo2, emo2)
+
+    for f in ("assets/menu.svg", "assets/menu-widget.svg"):
+        fp = ROOT / f
+        txt = fp.read_text(encoding="utf-8") if fp.exists() else ""
+        check(f"P3 {f} 存在且使用 currentColor",
+              fp.exists() and "currentColor" in txt and "<svg" in txt)
+
+    # ── B8 系统代理探测（JSON 源在云主机/容器里常需走代理）──
+    saved = {k: os.environ.pop(k, None) for k in
+             ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy")}
+    try:
+        check("B8 无代理环境返回 None", main_mod._bg_proxy_url() is None)
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7890"
+        check("B8 读取 HTTPS_PROXY",
+              main_mod._bg_proxy_url() == "http://127.0.0.1:7890", main_mod._bg_proxy_url())
+        del os.environ["HTTPS_PROXY"]
+        os.environ["all_proxy"] = "socks5://127.0.0.1:1080"
+        check("B8 兼容小写 all_proxy",
+              main_mod._bg_proxy_url() == "socks5://127.0.0.1:1080", main_mod._bg_proxy_url())
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+    ok = all(RESULTS)
+    print(f"\nTOTAL {sum(RESULTS)}/{len(RESULTS)} passed")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
