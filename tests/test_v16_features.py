@@ -605,6 +605,47 @@ def main():
     check("23 渲染快照与落盘一致", out23.get("url") == "https://img.example/a.png"
           and out23.get("file") == str(fp23), out23)
 
+    # ── 24. 侧边栏背景必须用 <img> 层（CSP 可能禁 blob:）──
+    html24 = m._DASHBOARD_HTML
+    check("24 页面有背景 img 层", '<img id="bgImg"' in html24)
+    check("24 背景由 img 直接加载代理地址", "el.setAttribute('src', API + q)" in html24)
+    check("24 下载目标取当前图", "curBgUrl.startsWith('data:')" in html24 or "src.startsWith('data:')" in html24)
+
+    # ── 25. 概览页图表：/stats 带 recent/hoursToday，页面有容器与绘制函数 ──
+    p25 = make_plugin()
+    stats25 = asyncio.run(p25.api_stats())
+    check("25 /stats 返回 recent", isinstance(stats25.get("recent"), list), type(stats25.get("recent")))
+    check("25 /stats 返回 hoursToday", isinstance(stats25.get("hoursToday"), list), type(stats25.get("hoursToday")))
+    html25 = m._DASHBOARD_HTML
+    check("25 概览有最近轮次图容器", 'id="chartRecent"' in html25)
+    check("25 概览有按小时图容器", 'id="chartHours"' in html25)
+    check("25 有组合图绘制函数", "function drawCombo(" in html25 and "function drawOvCharts(" in html25)
+
+    # ── 26. 首页组件：最近请求 / 今日按小时 两张图 ──
+    p26 = make_plugin()
+    import tempfile as _tf26
+    from datetime import datetime as _dt26
+    _d26 = Path(_tf26.mkdtemp(prefix="ts_w26_"))
+    _lp26 = _d26 / "usage-log.jsonl"
+    _lp26.write_text("\n".join(json.dumps({"t": _dt26.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "v": 1000 + i, "i": 800, "o": 200 + i, "c": 400, "m": "m", "ch": "c", "h": "h"})
+        for i in range(3)) + "\n", encoding="utf-8")
+    p26._log_path = _lp26
+    p26._load_history()
+    now26 = _dt26.now()
+    p26._hours[now26.strftime("%Y-%m-%d")] = [
+        None if h not in (9, 10, 11) else
+        {"v": 1000 * (h - 8), "i": 800, "o": 200, "c": 400, "r": 3, "e": 0}
+        for h in range(24)]
+    p26._sess = {"start": 0, "last": 0, "r": 1, "v": 1, "i": 1, "o": 0, "c": 0,
+                 "e": 0, "aggs": {}, "sid": "", "ds": 0.0, "dc": 0, "dmin": None, "dmax": None}
+    html26 = p26.widget_home()
+    check("26 首页组件有最近请求图", "最近 12 轮" in html26, len(html26))
+    check("26 首页组件有今日按小时图", "今日按小时" in html26 and html26.count("<svg") >= 2, html26.count("<svg"))
+    check("26 首页组件保留按天图", "近 7 天" in html26, len(html26))
+    check("26 组合图返回 SVG", "viewBox" in m.TokenStatsPlugin._mini_combo_svg(
+        [(1, 0.5), (2, None), (3, 0.8)], xlabels={0: "a"}), "no svg")
+
     ok = all(RESULTS)
     print(f"\nTOTAL {sum(RESULTS)}/{len(RESULTS)} passed")
     return 0 if ok else 1

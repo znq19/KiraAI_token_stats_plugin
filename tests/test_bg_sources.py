@@ -379,6 +379,34 @@ def main():
     check("B11 下载返回该 URL 的字节（不是最新那张）",
           getattr(resp11, "body", b"") == b"AAA", getattr(resp11, "body", b""))
 
+    # ── B12 同一图源 URL 多张时，下载要精确到"眼前这张"（t= 令牌）──
+    async def b12():
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="ts_b12_"))
+        p = make_plugin(); p._data_dir = d; p.bg_keep = 20
+        async def fake_pick(**kw): return "https://x.example/acg"
+        p._bg_pick = fake_pick
+        seq = [b"FIRST", b"SECOND"]
+        calls = {"n": 0}
+        async def fake_dl(url):
+            v = seq[min(calls["n"], 1)]; calls["n"] += 1
+            return v, "image/png"
+        p._download_bg = fake_dl
+        await p.api_bg_random(FakeReq(t="111"))
+        await p.api_bg_random(FakeReq(t="222"))
+        r1 = await p.api_bg_file(FakeReq(t="111"))
+        r2 = await p.api_bg_file(FakeReq(t="222"))
+        return getattr(r1, "body", b""), getattr(r2, "body", b"")
+    b12a, b12b = asyncio.run(b12())
+    check("B12 令牌 111 取回第一张", b12a == b"FIRST", b12a)
+    check("B12 令牌 222 取回第二张", b12b == b"SECOND", b12b)
+
+    async def b12f():
+        p = make_plugin()
+        r = await p.api_bg_file(FakeReq(f="../etc/passwd"))
+        return resp_status(r)
+    check("B12 非法文件名被拒绝", asyncio.run(b12f()) == 400)
+
     ok = all(RESULTS)
     print(f"\nTOTAL {sum(RESULTS)}/{len(RESULTS)} passed")
     return 0 if ok else 1
