@@ -145,7 +145,9 @@ PROVIDER_PRIORITY = (
     "alibaba", "xai", "meta", "mistral", "cohere", "azure", "amazon-bedrock",
 )
 
-def _catalog_from_providers(providers: dict, prefer: list | None = None) -> dict:
+def _catalog_from_providers(providers: dict, prefer: list | None = None,
+                            prefer_hosts: set | None = None,
+                            prefer_urls: set | None = None) -> dict:
     """把 models.dev 的 provider 目录压平成 {model_id: price}。
 
     **同名模型只留一条**（同一个模型在 5 家都有报价时不会生成 5 条规则、也不会重复计费）。
@@ -153,8 +155,9 @@ def _catalog_from_providers(providers: dict, prefer: list | None = None) -> dict
       1) 用户配置的 `pricing_sync_providers` 顺序（写了就用它排）；
       2) **厂牌匹配**：模型名自带厂牌时优先原作者（gemini→google、claude→anthropic、
          gpt→openai、kimi→moonshotai、glm→zhipuai、qwen→alibaba…），避免被二手渠道价顶掉；
-      3) `PROVIDER_PRIORITY` 的一手渠道顺序；
-      4) provider id 字母序（保证结果稳定、可复现）。
+      3) **历史里出现过的 host 优先**（你在用 opencode.ai，就选 opencode 的报价）；
+      4) `PROVIDER_PRIORITY` 的一手渠道顺序；
+      5) provider id 字母序（保证结果稳定、可复现）。
     """
     prefer = [str(x).lower() for x in (prefer or [])]
     brand_of = {
@@ -170,7 +173,28 @@ def _catalog_from_providers(providers: dict, prefer: list | None = None) -> dict
         "mistral": ("mistral", "mixtral", "codestral"),
     }
 
-    def _rank(pid_key: str, mid: str, has_cache: bool = False):
+    prefer_hosts = {str(h or '').lower() for h in (prefer_hosts or set()) if h}
+    prefer_urls = [str(u or '').lower() for u in (prefer_urls or set()) if u]
+
+    def _path_score(api: str) -> int:
+        """provider api 与历史 base_url 的公共路径段数：/zen/go/v1 更贴近 …/go/openai/v1。"""
+        try:
+            ap = urlparse(str(api or ""))
+            if not ap.hostname:
+                return 0
+            apath = {seg for seg in ap.path.split("/") if seg}
+            best = 0
+            for u in prefer_urls:
+                up = urlparse(u)
+                if (up.hostname or "") != ap.hostname:
+                    continue
+                upath = {seg for seg in up.path.split("/") if seg}
+                best = max(best, len(apath & upath))
+            return best
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _rank(pid_key: str, mid: str, has_cache: bool = False, api: str = ""):
         name = str(pid_key).lower()
         flat = str(mid).lower()
         # 把 "openai.gpt-oss-20b" / "qwen/qwen3-max" 这类前缀拆成 token 再比，
@@ -181,12 +205,19 @@ def _catalog_from_providers(providers: dict, prefer: list | None = None) -> dict
             or any(t == tag or t.startswith(tag) for t in tokens)
             for tag in brand_of.get(name, ())
         )
+        host = ""
+        try:
+            host = (urlparse(str(api or "")).netloc or "").lower()
+        except Exception:  # noqa: BLE001
+            host = ""
+        host_hit = 0 if host and any(host == h or host.endswith("." + h) for h in prefer_hosts) else 1
+        path_hit = -_path_score(api) if host_hit == 0 else 0
         # 用户显式列出的 provider 优先级最高（写了就是"用它的价"），
-        # 没列出/没配置时才看厂牌匹配，再退到一手渠道顺序。
+        # 其次看历史 host（实际在用的中转站），再厂牌、缓存、一手渠道顺序。
         pref_idx = prefer.index(name) if name in prefer else (len(prefer) if prefer else 0)
         pri_idx = PROVIDER_PRIORITY.index(name) if name in PROVIDER_PRIORITY else len(PROVIDER_PRIORITY)
-        # 排在同级时，优先保留"带缓存报价"的那家（信息更完整）
-        return (pref_idx, 0 if branded else 1, 0 if has_cache else 1, pri_idx, name)
+        return (pref_idx, host_hit, path_hit, 0 if branded else 1,
+                0 if has_cache else 1, pri_idx, name)
 
     best: dict[str, tuple] = {}
     for pid in (providers or {}):
@@ -205,13 +236,14 @@ def _catalog_from_providers(providers: dict, prefer: list | None = None) -> dict
                 cache = float(cache) if cache is not None else 0.0
             except (TypeError, ValueError):
                 cache = 0.0
-            key = _rank(pid, mid, has_cache=cache > 0)
+            key = _rank(pid, mid, has_cache=cache > 0, api=pdata.get("api") or "")
             if mid in best and best[mid][0] <= key:
                 continue
             best[mid] = (key, {
                 "id": mid,
                 "name": m.get("name") or mid,
                 "provider": pid,
+                "api": pdata.get("api") or "",
                 "input": inp,
                 "output": out,
                 "cache_read": cache,
@@ -416,30 +448,118 @@ def _parse_hhmm(s, default_h=0, default_m=0):
         return default_h, default_m
 
 
-# 峰谷方案库：每条计价规则通过 peak_profile 字段引用方案名（留空=默认方案）。
-# 方案格式：{"name": "默认工作日", "windows": [["09:00","12:00"],["14:00","18:00"]]}
-# 可在 WebUI「价格规则」页管理方案库；热重载后历史按各规则引用的方案重新分桶计价
-_PEAK_PROFILES = [
-    {"name": "默认工作日", "windows": [("09:00", "12:00"), ("14:00", "18:00")]},
-]
+PEAK_WINDOW_MAX = 8          # 每个方案最多几条分时窗口（与 Magpie 的 rateWindows 上限一致）
+PEAK_SLOT_MAX = PEAK_WINDOW_MAX + 1   # 聚合桶：0=谷时，1..N=第 N 条窗口
+
+def _parse_clock(s, allow_24: bool = False):
+    """HH:MM → 分钟；allow_24 允许结束时间 24:00。失败 None。"""
+    try:
+        h, m = str(s or "").strip().split(":")
+        h, m = int(h), int(m)
+        if h == 24 and m == 0 and allow_24:
+            return 1440
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            return None
+        return h * 60 + m
+    except Exception:  # noqa: BLE001
+        return None
+
+def _norm_days(days):
+    """星期数组归一：0=周日…6=周六；空表示每天。"""
+    if days is None or days == "":
+        return []
+    if isinstance(days, str):
+        parts = [x.strip() for x in days.replace("，", ",").split(",") if x.strip()]
+    else:
+        parts = list(days)
+    out = set()
+    for x in parts:
+        try:
+            if isinstance(x, str) and "-" in x:
+                a, b = x.split("-", 1)
+                a, b = int(a), int(b)
+                if 0 <= a <= b <= 6:
+                    out.update(range(a, b + 1))
+            else:
+                v = int(x)
+                if 0 <= v <= 6:
+                    out.add(v)
+        except (TypeError, ValueError):
+            continue
+    return sorted(out)
+
+def _normalize_window(w, profile=None):
+    """一条窗口 → {days,start,end,rate?}；兼容旧 [start,end] 元组。"""
+    if isinstance(w, dict):
+        st = _parse_clock(w.get("start"))
+        en = _parse_clock(w.get("end"), allow_24=True)
+        if st is None or en is None or st == en:
+            return None
+        item = {"days": _norm_days(w.get("days")), "start": f"{st // 60:02d}:{st % 60:02d}",
+                "end": "24:00" if en == 1440 else f"{en // 60:02d}:{en % 60:02d}"}
+        try:
+            rate = float(w.get("rate"))
+            if 0 < rate <= 1000:
+                item["rate"] = round(rate, 3)
+        except (TypeError, ValueError):
+            pass
+        return item
+    if isinstance(w, (list, tuple)) and len(w) == 2:
+        st = _parse_clock(w[0])
+        en = _parse_clock(w[1], allow_24=True)
+        if st is None or en is None or st == en:
+            return None
+        weekend = bool((profile or {}).get("weekend_peak"))
+        return {"days": [0, 1, 2, 3, 4, 5, 6] if weekend else [1, 2, 3, 4, 5],
+                "start": f"{st // 60:02d}:{st % 60:02d}",
+                "end": "24:00" if en == 1440 else f"{en // 60:02d}:{en % 60:02d}"}
+    return None
+
+def _normalize_profile(p):
+    """方案归一：窗口统一成 dict；保留 weekend_peak 仅作旧字段兼容。"""
+    if not isinstance(p, dict):
+        return None
+    name = str(p.get("name") or "").strip()
+    if not name:
+        return None
+    wins = []
+    for w in (p.get("windows") or []):
+        nw = _normalize_window(w, p)
+        if nw:
+            wins.append(nw)
+        if len(wins) >= PEAK_WINDOW_MAX:
+            break
+    if not wins:
+        return None
+    out = {"name": name, "windows": wins}
+    if p.get("weekend_peak"):
+        out["weekend_peak"] = True
+    return out
+
+def _window_matches(t: datetime, w: dict) -> bool:
+    """窗口是否命中 t：星期 0=周日…6=周六；支持跨午夜，窗口归属开始那天。"""
+    days = w.get("days") or []
+    wd = (t.weekday() + 1) % 7
+    st = _parse_clock(w.get("start"))
+    en = _parse_clock(w.get("end"), allow_24=True)
+    if st is None or en is None:
+        return False
+    tm = t.hour * 60 + t.minute
+    if st < en:
+        return (not days or wd in days) and st <= tm < en
+    # 跨午夜：开始当天 [st,24:00) + 次日 [00:00,en)
+    if tm >= st:
+        return not days or wd in days
+    return not days or ((wd - 1) % 7) in days
 
 
 def _is_peak_in(t: datetime, windows, weekend_peak: bool = False) -> bool:
-    """按窗口列表判断是否峰时（分钟级精度）。
-
-    默认周末恒谷（多数厂商如此）；某个渠道周末也算峰时就在峰谷方案里勾上
-    「周末也按峰段」，该方案会带 weekend_peak=True。
-    """
-    if t.weekday() >= 5 and not weekend_peak:
-        return False
-    tm = t.hour * 60 + t.minute
-    for ws, we in windows or []:
-        sh, sm = _parse_hhmm(ws)
-        eh, em = _parse_hhmm(we)
-        if sh * 60 + sm <= tm < eh * 60 + em:
+    """兼容旧接口：窗口列表（dict 或旧 [start,end]）里是否命中峰时。"""
+    for w in windows or []:
+        nw = w if isinstance(w, dict) else _normalize_window(w, {"weekend_peak": weekend_peak})
+        if nw and _window_matches(t, nw):
             return True
     return False
-
 
 def _profile_for_rule(r: dict) -> dict:
     """规则引用的峰谷方案（含 weekend_peak）；找不到就用默认方案。"""
@@ -456,17 +576,58 @@ def _windows_for_rule(r: dict):
     return _profile_for_rule(r).get("windows") or []
 
 
+def _rule_window_index(rule, t: datetime) -> int:
+    """记录在该规则下命中第几条分时窗口：0=谷时，1..N=窗口序号。"""
+    if rule is None or not bool(rule.get("peak_enabled", True)):
+        return 0
+    prof = _profile_for_rule(rule)
+    for idx, w in enumerate(prof.get("windows") or [], 1):
+        nw = w if isinstance(w, dict) else _normalize_window(w, prof)
+        if nw and _window_matches(t, nw):
+            return idx
+    return 0
+
+
+def _rule_prices_idx(r: dict, idx: int) -> tuple[float, float, float]:
+    """按窗口序号取三档单价：0=谷价；>0 时若规则启用窗口倍率则 谷价×rate。"""
+    def _num(key, fallback=0.0):
+        try:
+            v = r.get(key)
+            return float(v) if v is not None else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    base = (_num("hit_off"), _num("miss_off"), _num("out_off"))
+    if idx <= 0:
+        return base
+    prof = _profile_for_rule(r)
+    wins = prof.get("windows") or []
+    rate = 0.0
+    if 0 < idx <= len(wins):
+        w = wins[idx - 1]
+        nw = w if isinstance(w, dict) else _normalize_window(w, prof)
+        try:
+            rate = float((nw or {}).get("rate") or 0)
+        except (TypeError, ValueError):
+            rate = 0.0
+    if r.get("use_window_rate"):
+        # 倍率模式：窗口没配 rate 就按谷价（不再回落到旧峰价字段）
+        if rate > 0:
+            return (base[0] * rate, base[1] * rate, base[2] * rate)
+        return base
+    peak = (_num("hit_peak"), _num("miss_peak"), _num("out_peak"))
+    # 旧规则没写峰价时按谷价回落，避免峰段算 0
+    return tuple(p if r.get(("hit_peak", "miss_peak", "out_peak")[i]) is not None else base[i]
+                 for i, p in enumerate(peak))
+
+
 def _rule_is_peak(rule, t: datetime) -> bool:
     """某条记录在该规则下是否算峰时（含方案的 weekend_peak 标记）。
 
     分桶（历史聚合）与实时计算都必须走这里，否则"周末算峰段"的方案会让
     两条路径分出不同的桶 / 算出不同的钱。
     """
-    prof = _profile_for_rule(rule) if rule else (
-        _PEAK_PROFILES[0] if _PEAK_PROFILES else {})
-    if rule is not None and not bool(rule.get("peak_enabled", True)):
-        return False
-    return _is_peak_in(t, prof.get("windows") or [], bool(prof.get("weekend_peak")))
+    return _rule_window_index(rule, t) > 0
 
 
 def _is_peak(t: datetime) -> bool:
@@ -549,10 +710,18 @@ def _match_rule(rules: list, channel: str, model: str, url: str):
                 if mm.lower() in low_model:
                     score += 2
                 else:
-                    # 分隔符不同也算命中：Gemini3.8flash ≈ gemini-3.8-flash
-                    mm_n, model_n = _norm_model(mm), _norm_model(model)
-                    if mm_n and model_n and mm_n in model_n:
-                        score += 2
+                    # 分隔符/厂牌前缀都算命中：
+                    #   Google/gemini-3.8-flash ≈ Gemini3.8flash
+                    #   deepseek-ai/DeepSeek-V4.1-Flash ≈ deepseek-v4.1-flash
+                    model_n = _norm_model(model)
+                    cands = [mm]
+                    if "/" in mm:
+                        cands.append(mm.rsplit("/", 1)[1])
+                    for cand in cands:
+                        cn = _norm_model(cand)
+                        if cn and model_n and (cn == model_n or cn in model_n):
+                            score += 2
+                            break
             if r.get("channel_match") and channel and r["channel_match"].lower() in str(channel).lower():
                 score += 3
         # 同分时用户手写规则优先于自动同步的规则（_sync 标记），
@@ -569,9 +738,13 @@ def _match_rule(rules: list, channel: str, model: str, url: str):
 
 
 def _rule_currency(r: dict) -> str:
-    """规则计价币种：'积分'=积分/百万tokens，其余一律 CNY"""
-    cur = (r or {}).get("currency") or "CNY"
-    return "积分" if str(cur).strip() == "积分" else "CNY"
+    """规则计价币种：积分 / USD / CNY（其余一律 CNY）。"""
+    cur = str((r or {}).get("currency") or "CNY").strip().lower()
+    if cur in ("积分", "points", "point", "pts"):
+        return "积分"
+    if cur in ("usd", "$", "美元", "dollar", "us$"):
+        return "USD"
+    return "CNY"
 
 
 def _rule_unit(r: dict) -> str:
@@ -581,36 +754,21 @@ def _rule_unit(r: dict) -> str:
         return ""
     if "unit" in r:
         return str(r.get("unit") or "").strip()
-    return "¥" if _rule_currency(r) != "积分" else "积分"
+    cur = _rule_currency(r)
+    return {"积分": "积分", "USD": "$"}.get(cur, "¥")
 
 
 def _rule_prices(r: dict, peak: bool) -> tuple[float, float, float]:
-    """取规则在「峰 / 谷」档位的三档单价 (缓存命中, 未命中, 输出)。
-
-    **逐字段回落**：只写了一半字段的规则（常见于 URL/渠道专属价）不会在另一个
-    时段被当成 0 元；显式写的 0（如免费缓存）照旧保留。
-    内存聚合与日志现算**共用这一个函数**，保证两条路径永远一致。
-    """
-    def _one(peak_key: str, off_key: str) -> float:
-        val = r.get(peak_key) if peak else r.get(off_key)
-        if val is None:
-            val = r.get(off_key if peak else peak_key)
-        try:
-            return float(val) if val is not None else 0.0
-        except (TypeError, ValueError):
-            return 0.0
-
-    return _one("hit_peak", "hit_off"), _one("miss_peak", "miss_off"), _one("out_peak", "out_off")
+    """兼容旧接口：peak=True 取第 1 条窗口（旧规则即峰价字段）。"""
+    return _rule_prices_idx(r, 1 if peak else 0)
 
 
 def _rule_cost_ex(r: dict, input_t: int, output_t: int, cached_t: int, t: datetime):
     """按规则算费用 → (金额, 币种)；无规则/未匹配返回 (None, 'CNY')"""
     if r is None:
         return None, "CNY"
-    prof = _profile_for_rule(r)
-    peak = bool(r.get("peak_enabled", True)) and _is_peak_in(
-        t, prof.get("windows") or [], bool(prof.get("weekend_peak")))
-    hit, miss, out = _rule_prices(r, peak)
+    idx = _rule_window_index(r, t)
+    hit, miss, out = _rule_prices_idx(r, idx)
     amt = (cached_t * hit + max(0, input_t - cached_t) * miss + output_t * out) / 1_000_000
     return amt, _rule_currency(r)
 
@@ -828,40 +986,26 @@ class TokenStatsPlugin(BasePlugin):
         # 峰谷方案库：每条规则可选引用（peak_profile 字段）；兼容旧 peak_windows 全局配置
         global _PEAK_PROFILES
         profiles = pr.get("peak_profiles", None)
+        cleaned_p = []
         if isinstance(profiles, list) and profiles:
-            cleaned_p = []
             for p in profiles:
-                if not isinstance(p, dict) or not str(p.get("name") or "").strip():
-                    continue
-                w = p.get("windows")
-                if not isinstance(w, list) or not w:
-                    continue
-                cleaned_w = []
-                for item in w:
-                    if not (isinstance(item, (list, tuple)) and len(item) == 2):
-                        continue
-                    sh, sm = _parse_hhmm(item[0])
-                    eh, em = _parse_hhmm(item[1])
-                    if sh * 60 + sm < eh * 60 + em:
-                        cleaned_w.append((f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}"))
-                if cleaned_w:
-                    cleaned_p.append({"name": str(p["name"]).strip(), "windows": cleaned_w})
-            if cleaned_p:
-                _PEAK_PROFILES = cleaned_p
+                np = _normalize_profile(p)
+                if np:
+                    cleaned_p.append(np)
         else:
             # 兼容旧配置：全局 peak_windows → 默认方案
             pw = pr.get("peak_windows", None)
             if isinstance(pw, list) and pw:
-                cleaned_w = []
-                for item in pw:
-                    if not (isinstance(item, (list, tuple)) and len(item) == 2):
-                        continue
-                    sh, sm = _parse_hhmm(item[0])
-                    eh, em = _parse_hhmm(item[1])
-                    if sh * 60 + sm < eh * 60 + em:
-                        cleaned_w.append((f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}"))
-                if cleaned_w:
-                    _PEAK_PROFILES = [{"name": "默认工作日", "windows": cleaned_w}]
+                np = _normalize_profile({"name": "默认工作日", "windows": pw})
+                if np:
+                    cleaned_p.append(np)
+        if cleaned_p:
+            _PEAK_PROFILES = cleaned_p
+        else:
+            _PEAK_PROFILES = [_normalize_profile({
+                "name": "默认工作日",
+                "windows": [{"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "12:00", "rate": 2.0},
+                            {"days": [1, 2, 3, 4, 5], "start": "14:00", "end": "18:00", "rate": 2.0}]})]
 
         # ── 余额监测 ──
         bal = cfg.get("section_balance", {})
@@ -1087,6 +1231,9 @@ class TokenStatsPlugin(BasePlugin):
         self._cur_model = "未知"
         self._last_round = {"i": 0, "o": 0, "c": 0}
         self._recent_recs = deque(maxlen=20)   # 概览/首页图表用，避免轮询时读日志
+        self._hosts_seen: set[str] = set()      # 历史里出现过的 API host（同步选价用）
+        self._urls_seen: set[str] = set()       # 历史里出现过的完整 base_url（按路径选 provider）
+        self._last_base_url = ""
 
         # 来源继承：{sid: {"text": str, "source": str, "steps": int, "at": float}}
         self._pending = {}
@@ -1240,6 +1387,8 @@ class TokenStatsPlugin(BasePlugin):
 
     def _load_history(self):
         self._recent_recs.clear()
+        self._hosts_seen.clear()
+        self._urls_seen.clear()
         self._days.clear()
         self._hours.clear()
         self._mins.clear()
@@ -1316,16 +1465,16 @@ class TokenStatsPlugin(BasePlugin):
         d = _rec_dur(rec)
         # 分桶按该记录命中的规则所引用的峰谷方案（改方案后热重载 → 历史重分桶）
         _rule = _match_rule(self.rules, rec.get("ch", ""), rec.get("m", ""), rec.get("h", ""))
-        peak = _rule_is_peak(_rule, t)
+        slot_idx = _rule_window_index(_rule, t)
         key = f"{rec.get('m', '')}\u001F{rec.get('ch', '')}\u001F{rec.get('h', '')}"
 
         ds = self._days.setdefault(day, {"r": 0, "v": 0, "i": 0, "o": 0, "c": 0, "e": 0, "aggs": {}})
         ds["r"] += 1; ds["v"] += v; ds["i"] += i; ds["o"] += o; ds["c"] += c; ds["e"] += e
         _dur_acc(ds, d)
-        slots = ds["aggs"].setdefault(key, [None, None])
-        agg = slots[1 if peak else 0]
+        slots = ds["aggs"].setdefault(key, [None] * PEAK_SLOT_MAX)
+        agg = slots[slot_idx]
         if agg is None:
-            agg = slots[1 if peak else 0] = {"i": 0, "o": 0, "c": 0}
+            agg = slots[slot_idx] = {"i": 0, "o": 0, "c": 0}
         agg["i"] += i; agg["o"] += o; agg["c"] += c
 
         hs = self._hours.setdefault(day, [None] * 24)
@@ -1334,10 +1483,10 @@ class TokenStatsPlugin(BasePlugin):
             hr = hs[t.hour] = {"r": 0, "v": 0, "i": 0, "o": 0, "c": 0, "e": 0, "aggs": {}}
         hr["r"] += 1; hr["v"] += v; hr["i"] += i; hr["o"] += o; hr["c"] += c; hr["e"] += e
         _dur_acc(hr, d)
-        hslots = hr["aggs"].setdefault(key, [None, None])
-        hagg = hslots[1 if peak else 0]
+        hslots = hr["aggs"].setdefault(key, [None] * PEAK_SLOT_MAX)
+        hagg = hslots[slot_idx]
         if hagg is None:
-            hagg = hslots[1 if peak else 0] = {"i": 0, "o": 0, "c": 0}
+            hagg = hslots[slot_idx] = {"i": 0, "o": 0, "c": 0}
         hagg["i"] += i; hagg["o"] += o; hagg["c"] += c
 
         # 5 分钟桶（时间趋势最深层下钻）
@@ -1351,13 +1500,19 @@ class TokenStatsPlugin(BasePlugin):
             mb = mrow[m5] = {"r": 0, "v": 0, "i": 0, "o": 0, "c": 0, "e": 0, "aggs": {}}
         mb["r"] += 1; mb["v"] += v; mb["i"] += i; mb["o"] += o; mb["c"] += c; mb["e"] += e
         _dur_acc(mb, d)
-        mslots = mb["aggs"].setdefault(key, [None, None])
-        magg = mslots[1 if peak else 0]
+        mslots = mb["aggs"].setdefault(key, [None] * PEAK_SLOT_MAX)
+        magg = mslots[slot_idx]
         if magg is None:
-            magg = mslots[1 if peak else 0] = {"i": 0, "o": 0, "c": 0}
+            magg = mslots[slot_idx] = {"i": 0, "o": 0, "c": 0}
         magg["i"] += i; magg["o"] += o; magg["c"] += c
         # 最近 N 轮（图表用）：内存环形队列，轮询不再触发整份日志读取
         self._recent_recs.append({"t": rec.get("t", ""), "i": i, "o": o, "c": c, "v": v})
+        _h = str(rec.get("h") or "").lower()
+        if _h:
+            self._hosts_seen.add(_h)
+        _u = str(rec.get("u") or "").strip().lower()
+        if _u:
+            self._urls_seen.add(_u)
 
     def _apply_session(self, rec: dict):
         now = time.time()
@@ -1387,16 +1542,16 @@ class TokenStatsPlugin(BasePlugin):
         s["e"] += rec.get("e", 0)
         _dur_acc(s, _rec_dur(rec))
         key = f"{rec.get('m', '')}\u001F{rec.get('ch', '')}\u001F{rec.get('h', '')}"
-        slots = s["aggs"].setdefault(key, [None, None])
+        slots = s["aggs"].setdefault(key, [None] * PEAK_SLOT_MAX)
         try:
             rec_t = _parse_ts(rec["t"])
         except Exception:
             rec_t = datetime.now()
         _rule = _match_rule(self.rules, rec.get("ch", ""), rec.get("m", ""), rec.get("h", ""))
-        peak = _rule_is_peak(_rule, rec_t)
-        agg = slots[1 if peak else 0]
+        slot_idx = _rule_window_index(_rule, rec_t)
+        agg = slots[slot_idx]
         if agg is None:
-            agg = slots[1 if peak else 0] = {"i": 0, "o": 0, "c": 0}
+            agg = slots[slot_idx] = {"i": 0, "o": 0, "c": 0}
         agg["i"] += rec["i"]; agg["o"] += rec["o"]; agg["c"] += rec["c"]
 
     # ── 余额状态 ──
@@ -1457,7 +1612,7 @@ class TokenStatsPlugin(BasePlugin):
         世代差异：2.x 的 ModelInfo.model_id 就是可读模型名；3.0 起 model_id 改为
         内部稳定 UUID（uuid4().hex），可读名挪到 model_name（上游模型标识，空则= model_id）。
         故优先 model_name，回退 model_id——2.x 无 model_name 属性自动回退，行为不变。"""
-        channel, model, host = "默认渠道", "未知", ""
+        channel, model, host, base_url = "默认渠道", "未知", "", ""
         try:
             client = self.ctx.get_default_llm_client()
             mi = getattr(client, "model", None)
@@ -1493,6 +1648,7 @@ class TokenStatsPlugin(BasePlugin):
                            or getattr(client, "provider_name", None) or host or "默认渠道")
         except Exception:
             pass
+        self._last_base_url = base_url or ""
         return channel, model, host
 
     def _sid(self, event) -> str:
@@ -1643,6 +1799,8 @@ class TokenStatsPlugin(BasePlugin):
             "m": model, "s": src, "ch": channel, "h": host,
             "sid": sid,
         }
+        if getattr(self, "_last_base_url", ""):
+            rec["u"] = self._last_base_url
         if errs > 0:
             rec["e"] = errs
         # 单轮 LLM 耗时（秒，含工具中间步各算一条）；LLMResponse.time_consumed 可空，空则不写
@@ -1738,22 +1896,22 @@ class TokenStatsPlugin(BasePlugin):
             cur = _rule_currency(rule)
             unit = _rule_unit(rule)
             key = f"{cur}|{unit}"
-            for is_peak, agg in ((False, slots[0]), (True, slots[1])):
-                if agg is None:
+            for idx, agg in enumerate(slots or []):
+                if agg is None or idx >= PEAK_SLOT_MAX:
                     continue
-                pk = bool(rule.get("peak_enabled", True)) and is_peak
-                hit, miss, out = _rule_prices(rule, pk)
+                hit, miss, out = _rule_prices_idx(rule, idx)
                 amt = (agg["c"] * hit + max(0, agg["i"] - agg["c"]) * miss + agg["o"] * out) / 1_000_000
                 units[key] = units.get(key, 0.0) + amt
                 matched = True
         return units, matched
 
     def _aggs_cost_ex(self, aggs: dict):
-        """聚合桶 → (cny_total, pts_total, matched)。双币种分桶累计，永不混算（旧接口兼容）"""
+        """聚合桶 → (cny, pts, usd, matched)。三币种分桶累计，永不混算。"""
         units, matched = self._aggs_cost_units(aggs)
         cny = sum(v for k, v in units.items() if k.startswith("CNY|"))
         pts = sum(v for k, v in units.items() if k.startswith("积分|"))
-        return cny, pts, matched
+        usd = sum(v for k, v in units.items() if k.startswith("USD|"))
+        return cny, pts, usd, matched
 
     def _merge_range_aggs(self, from_date: str, to_date: str) -> dict:
         """合并区间内各天的 aggs 桶 → {mkey: [off, peak]}（_aggs_cost_* 期望的形状）。
@@ -1764,15 +1922,15 @@ class TokenStatsPlugin(BasePlugin):
         for k, v in self._days.items():
             if from_date <= k <= to_date:
                 for mkey, slots in v["aggs"].items():
-                    s2 = merged.setdefault(mkey, [None, None])
-                    for i in (0, 1):
-                        if slots[i] is None:
+                    s2 = merged.setdefault(mkey, [None] * PEAK_SLOT_MAX)
+                    for i, agg in enumerate(slots):
+                        if i >= PEAK_SLOT_MAX or agg is None:
                             continue
                         if s2[i] is None:
                             s2[i] = {"i": 0, "o": 0, "c": 0}
-                        s2[i]["i"] += slots[i]["i"]
-                        s2[i]["o"] += slots[i]["o"]
-                        s2[i]["c"] += slots[i]["c"]
+                        s2[i]["i"] += agg["i"]
+                        s2[i]["o"] += agg["o"]
+                        s2[i]["c"] += agg["c"]
         return merged
 
     def _range_cost_ex(self, from_date: str, to_date: str):
@@ -1841,7 +1999,7 @@ class TokenStatsPlugin(BasePlugin):
         ckey = ("all", url, name, model_ref)
         hit = self._since_cost_cache.get(ckey)
         if hit and hit[0] == fp:
-            return hit[1], hit[2], hit[3]
+            return hit[1], hit[2], hit[3], hit[4]
         merged = {}
         for ds in self._days.values():
             for mkey, slots in ds["aggs"].items():
@@ -1853,33 +2011,33 @@ class TokenStatsPlugin(BasePlugin):
                     continue
                 if not self._model_ref_hit(parts[0] if len(parts) > 0 else "", channel, host, model_ref):
                     continue
-                slots2 = merged.setdefault(mkey, [None, None])
-                for i in (0, 1):
-                    if slots[i] is None:
+                slots2 = merged.setdefault(mkey, [None] * PEAK_SLOT_MAX)
+                for i, agg in enumerate(slots):
+                    if i >= PEAK_SLOT_MAX or agg is None:
                         continue
                     if slots2[i] is None:
                         slots2[i] = {"i": 0, "o": 0, "c": 0}
-                    slots2[i]["i"] += slots[i]["i"]
-                    slots2[i]["o"] += slots[i]["o"]
-                    slots2[i]["c"] += slots[i]["c"]
+                    slots2[i]["i"] += agg["i"]
+                    slots2[i]["o"] += agg["o"]
+                    slots2[i]["c"] += agg["c"]
         if not merged:
-            self._since_cost_cache[ckey] = (fp, 0.0, 0.0, False)
-            return 0.0, 0.0, False
-        cny, pts, matched = self._aggs_cost_ex(merged)
-        self._since_cost_cache[ckey] = (fp, cny, pts, matched)
-        return cny, pts, matched
+            self._since_cost_cache[ckey] = (fp, 0.0, 0.0, 0.0, False)
+            return 0.0, 0.0, 0.0, False
+        cny, pts, usd, matched = self._aggs_cost_ex(merged)
+        self._since_cost_cache[ckey] = (fp, cny, pts, usd, matched)
+        return cny, pts, usd, matched
 
     def _channel_cost_since_ex(self, url: str, name: str, since: datetime, model_ref: str = ""):
-        """自 since 时刻以来（含）的渠道计费 → (cny, pts, matched)。
-        逐条扫日志，按 t >= since 过滤；双币种分开累计。
+        """自 since 时刻以来（含）的渠道计费 → (cny, pts, usd, matched)。
+        逐条扫日志，按 t >= since 过滤；三币种分开累计。
         带缓存：记录数/最新时间戳/规则 hash 未变直接复用（余额估算高频调用）"""
         recs = self._read_records()
         fp = self._calc_fingerprint(recs)
         ckey = ("since", url, name, model_ref, since.isoformat())
         hit = self._since_cost_cache.get(ckey)
         if hit and hit[0] == fp:
-            return hit[1], hit[2], hit[3]
-        cny, pts, matched = 0.0, 0.0, False
+            return hit[1], hit[2], hit[3], hit[4]
+        cny, pts, usd, matched = 0.0, 0.0, 0.0, False
         since_day = since.strftime("%Y-%m-%d")
         for r in recs:
             # 日前缀预筛：早于 since 当天的记录必早于 since，直接跳过不解析
@@ -1902,13 +2060,15 @@ class TokenStatsPlugin(BasePlugin):
             amt, cur = _rule_cost_ex(rule, r.get("i", 0), r.get("o", 0), r.get("c", 0), t)
             if cur == "积分":
                 pts += amt
+            elif cur == "USD":
+                usd += amt
             else:
                 cny += amt
             matched = True
-        self._since_cost_cache[ckey] = (fp, cny, pts, matched)
+        self._since_cost_cache[ckey] = (fp, cny, pts, usd, matched)
         if len(self._since_cost_cache) > 64:
             self._since_cost_cache.clear()  # 有界：键含 since/url 组合，防止无限增长
-        return cny, pts, matched
+        return cny, pts, usd, matched
 
     # ── 余额探测 ──
 
@@ -1948,7 +2108,12 @@ class TokenStatsPlugin(BasePlugin):
         默认积分→积分、其余→全局 balance_unit"""
         if "unit" in src:
             return str(src.get("unit") or "").strip()
-        return "积分" if self._src_currency(src) == "积分" else self.balance_unit
+        cur = str(self._src_currency(src) or "").strip().lower()
+        if cur == "积分":
+            return "积分"
+        if cur in ("usd", "$", "美元", "dollar"):
+            return "$"
+        return self.balance_unit
 
     def _resolve_balance_state(self, src: dict) -> dict:
         """当前额度：估算型（preset/daily/rolling）按公式本地推算；
@@ -1994,12 +2159,14 @@ class TokenStatsPlugin(BasePlugin):
         try:
             if anchor is not None and anchor_dt is not None:
                 # 锚定：设定值 − 其后计费（daily/rolling 另加此后发放；daily 跨刷新自动回落）
-                cny, pts, matched = self._channel_cost_since_ex(src.get("url", ""), name, anchor_dt, model_ref)
-                cost = pts if currency == "积分" else cny
+                cny, pts, usd, matched = self._channel_cost_since_ex(src.get("url", ""), name, anchor_dt, model_ref)
+                cur_l = str(currency or "").strip().lower()
+                cost = pts if cur_l == "积分" else (usd if cur_l in ("usd", "$", "美元") else cny)
                 if s_type == "daily" and _last_refresh(now, refresh) > anchor_dt:
                     # 跨刷新：锚定失效，回落每日额度模型
                     cost2 = self._channel_cost_since_ex(src.get("url", ""), name, _last_refresh(now, refresh), model_ref)
-                    c2 = cost2[1] if currency == "积分" else cost2[0]
+                    cur_l2 = str(currency or "").strip().lower()
+                    c2 = cost2[1] if cur_l2 == "积分" else (cost2[2] if cur_l2 in ("usd", "$", "美元") else cost2[0])
                     cur = daily - c2
                     return {"balance": cur, "currency": currency,
                             "at": now.strftime("%Y-%m-%d %H:%M:%S"), "ok": True,
@@ -2019,8 +2186,9 @@ class TokenStatsPlugin(BasePlugin):
                 if daily <= 0:
                     return {"balance": 0, "currency": currency, "at": "", "ok": False,
                             "msg": "daily 源需填「每日额度」（当前 = 每日额度 − 本周期计费）；可再填「当前余额(对表)」校准"}
-                cny, pts, matched = self._channel_cost_since_ex(src.get("url", ""), name, _last_refresh(now, refresh), model_ref)
-                cost = pts if currency == "积分" else cny
+                cny, pts, usd, matched = self._channel_cost_since_ex(src.get("url", ""), name, _last_refresh(now, refresh), model_ref)
+                cur_l = str(currency or "").strip().lower()
+                cost = pts if cur_l == "积分" else (usd if cur_l in ("usd", "$", "美元") else cny)
                 cur = daily - cost
                 return {"balance": cur, "currency": currency,
                         "at": now.strftime("%Y-%m-%d %H:%M:%S"), "ok": True,
@@ -2034,8 +2202,9 @@ class TokenStatsPlugin(BasePlugin):
             if initial is None:
                 return {"balance": 0, "currency": currency, "at": "", "ok": False,
                         "msg": "preset 源需先填「初始额度」或「当前余额(对表)」"}
-            cny, pts, matched = self._channel_cost_ex(src.get("url", ""), name, model_ref)
-            cost = pts if currency == "积分" else cny
+            cny, pts, usd, matched = self._channel_cost_ex(src.get("url", ""), name, model_ref)
+            cur_l = str(currency or "").strip().lower()
+            cost = pts if cur_l == "积分" else (usd if cur_l in ("usd", "$", "美元") else cny)
             cur = initial - cost
             return {"balance": cur, "currency": currency,
                     "at": now.strftime("%Y-%m-%d %H:%M:%S"), "ok": True,
@@ -2652,12 +2821,10 @@ class TokenStatsPlugin(BasePlugin):
                 cur = _rule_currency(rule)
                 unit = _rule_unit(rule)
                 key = f"{cur}|{unit}"
-                pk = _rule_is_peak(rule, t)
-                hit_r, miss, out = _rule_prices(rule, pk)
-                amt = (int(rec.get("c", 0) or 0) * hit_r
-                       + max(0, int(rec.get("i", 0) or 0) - int(rec.get("c", 0) or 0)) * miss
-                       + int(rec.get("o", 0) or 0) * out) / 1_000_000
-                units[key] = units.get(key, 0.0) + amt
+                amt, cur2 = _rule_cost_ex(rule, int(rec.get("i", 0) or 0), int(rec.get("o", 0) or 0),
+                                          int(rec.get("c", 0) or 0), t)
+                if amt is not None:
+                    units[key] = units.get(key, 0.0) + amt
             # 缓存上限防膨胀：超过 64 条清空重建
             if len(self._alert_usage_cache) > 64:
                 self._alert_usage_cache.clear()
@@ -3718,8 +3885,8 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         return await self._bg_pick(r18=self._r18_allowed_for(sid), orientation="land")
 
     @staticmethod
-    def _mini_combo_svg(points, width=190, height=78, xlabels=None) -> str:
-        """首页卡片用迷你组合图：柱=总量，折线=命中率。points=[(v, hit|None), ...]"""
+    def _mini_combo_svg(points, width=190, height=78, xlabels=None, stacks=None) -> str:
+        """首页卡片用迷你组合图：柱=总量（可堆叠输入/缓存/输出），折线=命中率。"""
         pts = [(max(0.0, float(v or 0)), h) for v, h in (points or [])]
         n = len(pts)
         if not n:
@@ -3736,11 +3903,26 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         bars, line, dots, texts = [], [], [], []
         for i, (v, hit) in enumerate(pts):
             x = L + i * gap + (gap - bw) / 2
-            bh = v / maxv * ph
-            y = T + ph - bh
-            color = "#bae6fd" if i == n - 1 else "#38bdf8"
-            bars.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-                        f'rx="1.6" fill="{color}" opacity="{0.9 if v else 0.14}"></rect>')
+            st = stacks[i] if stacks and i < len(stacks) else None
+            if st:
+                acc = 0.0
+                for key, color in (("i", "#38bdf8"), ("c", "#22d3ee"), ("o", "#a78bfa")):
+                    sh = max(0.0, float(st.get(key, 0) or 0)) / maxv * ph
+                    if sh <= 0:
+                        continue
+                    yy = T + ph - acc - sh
+                    bars.append(f'<rect x="{x:.1f}" y="{yy:.1f}" width="{bw:.1f}" height="{sh:.1f}" '
+                                f'rx="1.4" fill="{color}" opacity="0.9"></rect>')
+                    acc += sh
+                if acc <= 0:
+                    bars.append(f'<rect x="{x:.1f}" y="{T + ph - 1:.1f}" width="{bw:.1f}" height="1.0" '
+                                f'rx="0.5" fill="#38bdf8" opacity="0.15"></rect>')
+            else:
+                bh = v / maxv * ph
+                y = T + ph - bh
+                color = "#bae6fd" if i == n - 1 else "#38bdf8"
+                bars.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                            f'rx="1.6" fill="{color}" opacity="{0.9 if v else 0.14}"></rect>')
             cx = x + bw / 2
             if hit is not None:
                 yy = T + ph * (1 - max(0.0, min(1.0, float(hit))))
@@ -4105,7 +4287,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             t_r = t_i = t_o = t_c = t_v = 0
             t_dur = {"ds": 0.0, "dc": 0, "dmin": None, "dmax": None}
             errs = 0
-            cny_tot = pts_tot = 0.0
+            cny_tot = pts_tot = usd_tot = 0.0
             any_matched = False
 
             for r in self._read_records():
@@ -4139,6 +4321,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     a["matched"] = True
                     if cur == "积分":
                         pts_tot += amt
+                    elif cur == "USD":
+                        usd_tot += amt
                     else:
                         cny_tot += amt
                     any_matched = True
@@ -4170,6 +4354,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     tot_bits.append(f"¥{cny_tot:.4f}")
                 if pts_tot:
                     tot_bits.append(f"积分 {pts_tot:,.4f}")
+                if usd_tot:
+                    tot_bits.append(f"${usd_tot:,.4f}")
             sb.append(f"合计 | {t_r} | {_fmt_num(t_i)} | {_fmt_num(t_o)} | {_fmt_num(t_c)} | {_fmt_num(t_v)} | {_fmt_dur(_dur_stats(t_dur)[0])} | {' + '.join(tot_bits) if tot_bits else '—'}")
             if errs > 0:
                 sb.append(f"出错标记合计：{errs}")
@@ -4813,7 +4999,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     **_dur_fields(hr),
                 })
             top = self._all_top_models(day, day)
-            return {"from": day, "to": day, "day": day, "unit": "hour", "days": hours, "topModels": top}
+            return {"from": day, "to": day, "day": day, "unit": "hour", "days": hours, "topModels": top,
+                    "fx": float(getattr(self, "pricing_fx", 7.2) or 7.2)}
 
         if day and hour_s.isdigit() and day in self._mins:
             h = int(hour_s)
@@ -4832,7 +5019,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                         })
                 top = self._all_top_models()
                 return {"from": day, "to": day, "day": day, "hour": h, "unit": "min5",
-                        "days": buckets, "topModels": top}
+                        "days": buckets, "topModels": top,
+                        "fx": float(getattr(self, "pricing_fx", 7.2) or 7.2)}
 
         # 按天（内存按天聚合 self._days 现算，零磁盘扫描；缺天补 0 桶；total 超 62 天按月聚合）
         if range_key == "total" or range_key == "all":
@@ -4850,6 +5038,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
         day_keys = sorted(k for k in self._days if frm <= k <= to)
         span = len(day_keys)
         top_models = {}
+        fx = float(getattr(self, "pricing_fx", 7.2) or 7.2)
         if span > 62:
             # 累计且跨度大 → 按月聚合（避免上百根柱）
             mbuckets = {}
@@ -4868,15 +5057,16 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     if src.get("dmax") is not None and (b["dmax"] is None or src["dmax"] > b["dmax"]):
                         b["dmax"] = src["dmax"]
                 for m in self._bucket_fee_models(src["aggs"]):
-                    bm = b["_models"].setdefault(m["name"], {"name": m["name"], "cny": 0.0, "pts": 0.0})
-                    bm["cny"] += m["cny"]; bm["pts"] += m["pts"]
-                    tm = top_models.setdefault(m["name"], {"name": m["name"], "cny": 0.0, "pts": 0.0})
-                    tm["cny"] += m["cny"]; tm["pts"] += m["pts"]
+                    bm = b["_models"].setdefault(m["name"], {"name": m["name"], "cny": 0.0, "pts": 0.0, "usd": 0.0})
+                    bm["cny"] += m["cny"]; bm["pts"] += m["pts"]; bm["usd"] += m.get("usd", 0)
+                    tm = top_models.setdefault(m["name"], {"name": m["name"], "cny": 0.0, "pts": 0.0, "usd": 0.0})
+                    tm["cny"] += m["cny"]; tm["pts"] += m["pts"]; tm["usd"] += m.get("usd", 0)
             days = []
             for mk2 in sorted(mbuckets.keys()):
                 b = mbuckets[mk2]
                 b["models"] = sorted(b.pop("_models").values(),
-                                     key=lambda x: x["cny"] + x["pts"] / 500, reverse=True)[:8]
+                                     key=lambda x: x["cny"] + x["pts"] / 500 + x.get("usd", 0) * fx,
+                                     reverse=True)[:8]
                 b.pop("_aggs", None)
                 b.update(_dur_fields(b))
                 for kk in ("ds", "dc", "dmin", "dmax"):
@@ -4899,8 +5089,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                                      "o": src["o"], "c": src["c"], "e": src["e"], "models": models_l,
                                      **_dur_fields(src)})
                         for m in models_l:
-                            tm = top_models.setdefault(m["name"], {"name": m["name"], "cny": 0.0, "pts": 0.0})
-                            tm["cny"] += m["cny"]; tm["pts"] += m["pts"]
+                            tm = top_models.setdefault(m["name"], {"name": m["name"], "cny": 0.0, "pts": 0.0, "usd": 0.0})
+                            tm["cny"] += m["cny"]; tm["pts"] += m["pts"]; tm["usd"] += m.get("usd", 0)
                     else:
                         days.append({"d": dk, "r": 0, "v": 0, "i": 0, "o": 0, "c": 0, "e": 0, "models": [],
                                      "da": None, "dmin": None, "dmax": None})
@@ -4913,8 +5103,10 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                                  "models": self._bucket_fee_models(src["aggs"]),
                                  **_dur_fields(src)})
             unit = "day"
-        models = sorted(top_models.values(), key=lambda x: x["cny"] + x["pts"] / 500, reverse=True)[:8]
-        return {"from": frm, "to": to, "unit": unit, "days": days, "topModels": models}
+        models = sorted(top_models.values(), key=lambda x: x["cny"] + x["pts"] / 500 + x.get("usd", 0) * fx,
+                        reverse=True)[:8]
+        return {"from": frm, "to": to, "unit": unit, "days": days, "topModels": models,
+                "fx": float(getattr(self, "pricing_fx", 7.2) or 7.2)}
 
     def _bucket_fee_models(self, aggs: dict):
         """桶内按模型聚合费用（内存 aggs 现算，无磁盘扫描）→ [{name,cny,pts}] Top8"""
@@ -4928,19 +5120,22 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             if rule is None:
                 continue
             cur = _rule_currency(rule)
-            for is_peak, agg in ((False, slots[0]), (True, slots[1])):
-                if agg is None:
+            for idx, agg in enumerate(slots or []):
+                if agg is None or idx >= PEAK_SLOT_MAX:
                     continue
-                pk = bool(rule.get("peak_enabled", True)) and is_peak
-                hit, miss, out = _rule_prices(rule, pk)
+                hit, miss, out = _rule_prices_idx(rule, idx)
                 amt = (agg["c"] * hit + max(0, agg["i"] - agg["c"]) * miss + agg["o"] * out) / 1_000_000
-                m = per.setdefault(model or "未知", {"name": model or "未知", "cny": 0.0, "pts": 0.0})
+                m = per.setdefault(model or "未知", {"name": model or "未知", "cny": 0.0, "pts": 0.0, "usd": 0.0})
                 if cur == "积分":
                     m["pts"] += amt
+                elif cur == "USD":
+                    m["usd"] += amt
                 else:
                     m["cny"] += amt
-        arr = sorted(per.values(), key=lambda x: x["cny"] + x["pts"] / 500, reverse=True)[:8]
-        return [x for x in arr if x["cny"] or x["pts"]]
+        fx = float(getattr(self, "pricing_fx", 7.2) or 7.2)
+        arr = sorted(per.values(), key=lambda x: x["cny"] + x["pts"] / 500 + x.get("usd", 0) * fx,
+                     reverse=True)[:8]
+        return [x for x in arr if x["cny"] or x["pts"] or x.get("usd")]
 
     def _all_top_models(self, frm: str = "", to: str = ""):
         """Top8 模型（费用分色图例用）；frm/to 非空时只统计该日期范围（按天）"""
@@ -4960,12 +5155,16 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             if amt is None:
                 continue
             mk = r.get("m", "") or "未知"
-            m = top.setdefault(mk, {"name": mk, "cny": 0.0, "pts": 0.0})
+            m = top.setdefault(mk, {"name": mk, "cny": 0.0, "pts": 0.0, "usd": 0.0})
             if cur == "积分":
                 m["pts"] += amt
+            elif cur == "USD":
+                m["usd"] += amt
             else:
                 m["cny"] += amt
-        return sorted(top.values(), key=lambda x: x["cny"] + x["pts"] / 500, reverse=True)[:8]
+        fx = float(getattr(self, "pricing_fx", 7.2) or 7.2)
+        return sorted(top.values(), key=lambda x: x["cny"] + x["pts"] / 500 + x.get("usd", 0) * fx,
+                      reverse=True)[:8]
 
     @register.api(method="GET", path="/models", auth=True)
     async def api_models(self):
@@ -5613,12 +5812,47 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 sessions.append({"sid": sid, "name": sid})
         return {"balance_sources": bal_names, "source_labels": src_labels, "sessions": sessions}
 
+    @register.api(method="GET", path="/pricing-test", auth=True)
+    async def api_pricing_test(self, request: Request):
+        """用最近记录试算某条规则：只返回确实由它命中的记录，验证匹配是否符合预期。"""
+        try:
+            idx = int(request.query_params.get("i", "-1"))
+        except Exception:
+            idx = -1
+        if idx < 0 or idx >= len(self.rules or []):
+            return {"ok": False, "msg": "规则不存在"}
+        rule = self.rules[idx]
+        recs = self._read_records()[-40:]
+        items = []
+        for rec in recs:
+            matched = _match_rule(self.rules, rec.get("ch", ""), rec.get("m", ""), rec.get("h", ""))
+            if matched is not rule:
+                continue
+            try:
+                t = _parse_ts(rec.get("t", ""))
+            except Exception:
+                continue
+            amt, cur = _rule_cost_ex(rule, int(rec.get("i", 0) or 0), int(rec.get("o", 0) or 0),
+                                     int(rec.get("c", 0) or 0), t)
+            items.append({"t": rec.get("t", ""), "m": rec.get("m", ""), "ch": rec.get("ch", ""),
+                          "h": rec.get("h", ""), "i": int(rec.get("i", 0) or 0),
+                          "o": int(rec.get("o", 0) or 0), "c": int(rec.get("c", 0) or 0),
+                          "amt": round(amt, 4) if amt is not None else None, "cur": cur})
+        return {"ok": True, "name": rule.get("name", ""), "total": len(items),
+                "items": items[-10:]}
+
     @register.api(method="GET", path="/pricing", auth=True)
     async def api_pricing(self):
-        return {"rules": self.rules,
-                "peak_profiles": [{"name": p["name"], "windows": [list(w) for w in p["windows"]],
-                                   **({"weekend_peak": True} if p.get("weekend_peak") else {})}
-                                  for p in _PEAK_PROFILES]}
+        profiles = []
+        for p in _PEAK_PROFILES:
+            np = _normalize_profile(p)
+            if not np:
+                continue
+            item = {"name": np["name"], "windows": [dict(w) for w in np["windows"]]}
+            if p.get("weekend_peak"):
+                item["weekend_peak"] = True
+            profiles.append(item)
+        return {"rules": self.rules, "peak_profiles": profiles}
 
     # ── 价格目录同步（models.dev —— Magpie 的目录同样来自这里）──────────
     #
@@ -5746,7 +5980,23 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             catalog = {}
             prefer = self.pricing_sync_providers
             providers = data
-            catalog = _catalog_from_providers(providers, prefer)
+            # 当前客户端配置也是"你在用哪个中转站"的强信号（比历史更即时）
+            cur_host, cur_url = "", ""
+            try:
+                self._resolve_channel_model()
+                cur_url = str(getattr(self, "_last_base_url", "") or "")
+                cur_host = (urlparse(cur_url).hostname or "") if cur_url else ""
+            except Exception:  # noqa: BLE001
+                pass
+            hosts = set(self._hosts_seen)
+            urls = set(self._urls_seen)
+            if cur_host:
+                hosts.add(cur_host.lower())
+            if cur_url:
+                urls.add(cur_url.lower())
+            catalog = _catalog_from_providers(providers, prefer,
+                                             prefer_hosts=hosts,
+                                             prefer_urls=urls)
             return catalog, ""
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
@@ -5770,6 +6020,14 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             "_sync": "models.dev",
             "_provider": item.get("provider", ""),
         }
+        # 带上该 provider 的 API host 作为 url_match：同一模型几十家报价时，
+        # 你实际请求的是哪个中转站（opencode.ai 等）就优先用那家的规则。
+        try:
+            _host = (urlparse(str(item.get("api") or "")).netloc or "").lower()
+            if _host:
+                rule["url_match"] = _host
+        except Exception:  # noqa: BLE001
+            pass
         # 继承同名规则的峰谷结构：只搬"倍率/方案"，价格用新值
         old = None
         for r in self.rules or []:
@@ -5785,6 +6043,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 except (TypeError, ValueError):
                     return fallback
             rule["peak_enabled"] = True
+            if old.get("use_window_rate"):
+                rule["use_window_rate"] = True
             if old.get("peak_profile"):
                 rule["peak_profile"] = old["peak_profile"]
             rule["miss_peak"] = round(base_in * ratio("miss_peak", "miss_off"), 4)
@@ -5824,7 +6084,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 new_cnt += 1
             elif (abs(float(old.get("miss_off") or 0) - rule["miss_off"]) > 1e-6
                   or abs(float(old.get("out_off") or 0) - rule["out_off"]) > 1e-6
-                  or abs(float(old.get("hit_off") or 0) - rule["hit_off"]) > 1e-6):
+                  or abs(float(old.get("hit_off") or 0) - rule["hit_off"]) > 1e-6
+                  or str(old.get("url_match") or "") != str(rule.get("url_match") or "")):
                 action = "update"
                 upd_cnt += 1
             else:
@@ -5967,6 +6228,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                 continue
             item = {"name": name, "peak_enabled": bool(r.get("peak_enabled", True)),
                     "enabled": r.get("enabled", True) != False}
+            if r.get("use_window_rate"):
+                item["use_window_rate"] = True
             for k in ("url_match", "model_match", "channel_match", "currency", "peak_profile"):
                 v = r.get(k)
                 if v not in (None, ""):
@@ -6038,7 +6301,9 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
 
     @register.api(method="POST", path="/pricing-profiles", auth=True)
     async def api_pricing_profiles(self, request: Request):
-        """保存峰谷方案库：格式 [{"name":"默认工作日","windows":[["09:00","12:00"],["14:00","18:00"]]}]"""
+        """保存分时方案库：
+        [{"name":"默认工作日","windows":[
+            {"days":[1,2,3,4,5],"start":"09:00","end":"12:00","rate":2.0}, ...]}]"""
         try:
             body = await request.json()
         except Exception:
@@ -6055,24 +6320,14 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             if name in seen_names:
                 return {"ok": False, "msg": f"方案名重复：{name}"}
             seen_names.add(name)
-            w = p.get("windows")
-            if not isinstance(w, list) or not w:
+            if len(p.get("windows") or []) > PEAK_WINDOW_MAX:
+                return {"ok": False, "msg": f"方案「{name}」最多 {PEAK_WINDOW_MAX} 条窗口"}
+            np = _normalize_profile(p)
+            if not np:
                 continue
-            cleaned_w = []
-            for item in w:
-                if not (isinstance(item, (list, tuple)) and len(item) == 2):
-                    continue
-                sh, sm = _parse_hhmm(item[0])
-                eh, em = _parse_hhmm(item[1])
-                if sh * 60 + sm < eh * 60 + em:
-                    cleaned_w.append([f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}"])
-            if cleaned_w:
-                item = {"name": name, "windows": cleaned_w}
-                if p.get("weekend_peak"):
-                    item["weekend_peak"] = True
-                cleaned.append(item)
+            cleaned.append(np)
         if not cleaned:
-            return {"ok": False, "msg": "方案格式错误：需为 [{'name':'方案名','windows':[['09:00','12:00'],...]}] 且结束晚于开始"}
+            return {"ok": False, "msg": "方案格式错误：至少一条窗口，start/end 需为 HH:MM（结束可为 24:00）"}
         # 删除引用校验：被计价规则引用的方案不允许删（裸调 API 也拦）
         old_names = {p.get("name") for p in _PEAK_PROFILES}
         new_names = {p["name"] for p in cleaned}
@@ -6134,23 +6389,30 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             # 今日费用 / 余额（都用内存里已有的聚合与状态，零 IO）
             try:
                 units, _m = self._aggs_cost_units((self._days.get(today) or {}).get("aggs") or {})
-                cost_txt = ""
+                cost_parts = []
                 for _k, _amt in (units or {}).items():
-                    _unit = str(_k).partition("|")[2]
-                    cost_txt = (f"{_unit} {_amt:,.2f}".strip() if _unit else f"{_amt:,.2f}")
-                    break
+                    _unit = html.escape(str(_k).partition("|")[2])
+                    cost_parts.append(f"{_unit} {_amt:,.2f}".strip() if _unit else f"{_amt:,.2f}")
+                cost_txt = " · ".join(cost_parts)
             except Exception:  # noqa: BLE001
                 cost_txt = ""
+            # 余额：所有启用且探测成功的源都列出来，并带渠道名（否则多源会分不清）
             bal_txt = ""
             try:
+                rows = []
                 for src in (self.balance_sources or []):
                     if not src.get("enabled", True):
                         continue
                     st = self._resolve_balance_state(src)
-                    if st and st.get("ok"):
-                        unit = self._src_unit(src)
-                        bal_txt = f'{st["balance"]:.2f} {unit}'.strip()
-                        break
+                    if not (st and st.get("ok")):
+                        continue
+                    name = html.escape(str(src.get("name") or "余额"))
+                    unit = html.escape(self._src_unit(src) or "")
+                    amt = f'{st["balance"]:.2f}'
+                    rows.append(
+                        '<div style="font-size:12px;line-height:1.35;white-space:nowrap">'
+                        + f'{name} <b>{amt}</b>' + (f' {unit}' if unit else '') + '</div>')
+                bal_txt = "".join(rows)
             except Exception:  # noqa: BLE001
                 bal_txt = ""
 
@@ -6161,12 +6423,14 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
 
             # ── 请求级 / 时段级双序列图：柱 = 总量，折线 = 缓存命中率 ──
             recent = list(self._recent_recs)[-12:]
-            rpts = []
+            rpts, rstacks = [], []
             for r in recent:
                 ri = int(r.get("i", 0) or 0)
                 rc = int(r.get("c", 0) or 0)
+                ro = int(r.get("o", 0) or 0)
                 rv = int(r.get("v", 0) or 0)
                 rpts.append((rv, (rc / ri) if ri else None))
+                rstacks.append({"i": ri, "c": rc, "o": ro})
             rlabels = {}
             if recent:
                 rlabels[0] = str(recent[0].get("t", ""))[11:16]
@@ -6183,8 +6447,10 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     hpts.append((0, None))
             hlabels = {0: "0", 6: "6", 12: "12", 18: "18", 23: "23"}
 
-            def _chart_box(title, pts, xlabels, width=190, height=78, full=False):
-                svg = self._mini_combo_svg(pts, width=width, height=height, xlabels=xlabels)
+            def _chart_box(title, pts, xlabels, width=190, height=78, full=False,
+                           stacks=None, note="柱=总量 · 线=命中率"):
+                svg = self._mini_combo_svg(pts, width=width, height=height, xlabels=xlabels,
+                                           stacks=stacks)
                 if not svg:
                     return ""
                 style = ('flex:1 1 100%;max-width:100%;margin-top:2px' if full
@@ -6194,7 +6460,7 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
                     '<div style="font-size:10.5px;color:rgba(226,240,255,.55);margin-bottom:2px">'
                     + title + '</div>' + svg +
                     '<div style="font-size:9.5px;color:rgba(226,240,255,.4);margin-top:1px">'
-                    '柱=总量 · 线=命中率</div></div>'
+                    + note + '</div></div>'
                 )
 
             # 近 7 天（按天）：保留按天维度，但不再占用主视线
@@ -6212,7 +6478,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
 
             # 顺序：近 7 天 → 最近 12 轮（上方两张小图），今日按小时（下方整行，展得开）
             charts_html = (_chart_box("近 7 天", dpts, dlabels)
-                           + _chart_box("最近 12 轮", rpts, rlabels)
+                           + _chart_box("最近 12 轮", rpts, rlabels, stacks=rstacks,
+                                        note="柱=输入/缓存/输出 · 线=命中率")
                            + _chart_box("今日按小时", hpts, hlabels, width=420, height=58, full=True))
             if not charts_html:
                 charts_html = ('<div style="font-size:11px;color:rgba(226,240,255,.45)">'
@@ -6340,8 +6607,6 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 body{background:var(--bg);color:var(--fg);font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;padding:20px;font-size:14px;background-size:cover;background-position:center;background-attachment:fixed}
 body.bg-on #app{background:rgba(15,23,42,.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:16px;padding:20px;border:1px solid rgba(51,65,85,.5);box-shadow:0 8px 32px rgba(0,0,0,.35)}
 body::before{content:'';position:fixed;inset:0;background-image:var(--userbg,none);background-size:cover;background-position:center;opacity:0;transition:opacity .4s ease;pointer-events:none;z-index:0}
-#bgImg{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;pointer-events:none;opacity:0;transition:opacity .4s ease;filter:brightness(.78) saturate(.95)}
-body.hasbg #bgImg{opacity:1}
 body.hasbg::before{opacity:1;box-shadow:inset 0 0 0 9999px rgba(11,18,32,.45)}
 #app{position:relative;z-index:1}
 @media (prefers-reduced-motion: reduce){body::before{transition:none!important}}
@@ -6385,6 +6650,7 @@ h1 .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}}
 .box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+#priceBody{overflow-x:auto}#priceBody table{min-width:1120px}
 .hours .h{background:var(--inset)}
 .bar{background:var(--inset)}
 .box h3{font-size:14px;margin-bottom:10px;color:var(--fg)}
@@ -6446,7 +6712,6 @@ tr.cur td{background:rgba(52,211,153,.07)}
 <button id="r18Btn" title="R18 图源：关（点击开启）"><svg class="ico"><use href="#i-18"/></svg></button>
 <button id="skinBtn" title="随机背景：开（点击关闭）"><svg class="ico ico-on"><use href="#i-spark"/></svg><svg class="ico ico-off"><use href="#i-spark"/><use href="#i-slash"/></svg></button>
 <button id="bgBtn" title="自定义背景：单击选择图片（1-10 张），双击清除"><svg class="ico"><use href="#i-image"/></svg></button>
-<img id="bgImg" alt="">
 <div id="app">
 <h1><span class="dot" id="dot"></span>Token 用量统计</h1>
 <div class="sub" id="sub">加载中…</div>
@@ -6530,20 +6795,32 @@ tr.cur td{background:rgba(52,211,153,.07)}
       <button class="btn" id="priceAdd">＋ 添加规则</button>
       <button class="btn" id="priceSync">同步价格目录</button>
       <span style="color:var(--dim);font-size:12px" id="priceInfo"></span>
+      <span style="flex:1"></span>
+      <input id="priceSearch" placeholder="搜索名称/模型/渠道/URL…" style="width:200px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px">
+      <select id="priceFilter" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 8px;font-size:12px">
+        <option value="all">全部</option>
+        <option value="enabled">已启用</option>
+        <option value="disabled">已停用</option>
+        <option value="sync">自动同步</option>
+        <option value="manual">手写</option>
+      </select>
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:8px 12px">
       <span style="color:var(--dim);font-size:12px">峰谷方案库：</span>
       <select id="peakProfileSel" style="width:200px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px"></select>
       <input id="peakProfileName" style="width:130px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px" placeholder="方案名">
-      <input id="peakWindows" style="width:240px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font-size:12px" placeholder="09:00-12:00,14:00-18:00">
-      <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--dim);cursor:pointer">
-        <input type="checkbox" id="peakWeekend" style="accent-color:var(--acc)">周末也算峰段</label>
       <button class="btn" id="peakWindowsSave">保存方案</button>
       <button class="btn" id="peakProfileAdd">＋ 新建</button>
       <button class="btn" id="peakProfileDel">删除</button>
-      <span style="color:var(--dim);font-size:11px">每条计价规则可选自己的峰谷方案；格式 开始-结束，逗号分隔多段</span>
+      <span style="color:var(--dim);font-size:11px">星期 0=周日…6=周六，可写 1-5 或 0,6；结束可 24:00；倍率相对谷价</span>
+    </div>
+    <div id="peakWindowsList" style="display:flex;flex-direction:column;gap:6px;margin:8px 0"></div>
+    <div style="margin-bottom:4px">
+      <button class="btn" id="peakWindowAdd">＋ 分时窗口</button>
+      <span style="color:var(--dim);font-size:11px">按记录时间匹配第一个窗口；未命中按谷价</span>
     </div>
     <div id="priceSyncPanel" style="display:none;margin-bottom:12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--inset);font-size:12px"></div>
+    <div id="priceTestPanel" style="display:none;margin-bottom:12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--inset);font-size:12px"></div>
     <div id="priceBody"></div>
   </div>
 </div>
@@ -6837,13 +7114,14 @@ async function loadTrend(r){
     : (d.from+' ~ '+d.to+'（点柱 → 下钻该天按小时）');
   $('#trendBack').style.display = (curDay||curHour!==null) ? '' : 'none';
   const days = d.days||[], models = d.topModels||[];
+  const FX_USD = Number(d.fx) > 0 ? Number(d.fx) : 7.2;
   if(!days.length){ $('#trend').innerHTML='<div class="note" style="padding:20px">该范围暂无数据 <button class="btn" onclick="showTab(\'price\')">去配置价格规则</button></div>'; $('#trendLegend').innerHTML=''; $('#trendNote').textContent=''; return; }
   const maxV = Math.max(...days.map(x=>x.v),1);
   // 图例色与柱色统一：按 topModels 顺序建立 name→color 映射
   const colorOf = {};
   models.forEach((m,i)=>{ colorOf[m.name] = MODEL_COLORS[i%8]; });
   const legend = [];
-  models.forEach(m=>{ if(m.cny||m.pts) legend.push('<span><i style="background:'+colorOf[m.name]+'"></i>'+esc(m.name)+'</span>'); });
+  models.forEach(m=>{ if(m.cny||m.pts||m.usd) legend.push('<span><i style="background:'+colorOf[m.name]+'"></i>'+esc(m.name)+'</span>'); });
   legend.push('<span><i style="background:#334155"></i>未计价</span>');
   legend.push('<span><i style="background:transparent;border-top:2px dashed var(--purple);border-radius:0;height:0;width:14px;vertical-align:2px"></i>缓存命中率</span>');
   if(days.some(x=>x.da!=null)) legend.push('<span><i style="background:transparent;border-top:2px solid var(--warn);border-radius:0;height:0;width:14px;vertical-align:2px"></i>单轮耗时</span>');
@@ -6854,10 +7132,10 @@ async function loadTrend(r){
     const stack = [];
     const bm = x.models||[];
     if(bm.length){
-      const total = bm.reduce((s,m)=>s+m.cny+(m.pts||0)/500,0);
+      const total = bm.reduce((s,m)=>s+m.cny+(m.pts||0)/500+(m.usd||0)*FX_USD,0);
       if(total>0){
         bm.forEach(m=>{
-          const w = (m.cny+(m.pts||0)/500)/total*100;
+          const w = (m.cny+(m.pts||0)/500+(m.usd||0)*FX_USD)/total*100;
           if(w<0.3) return;
           stack.push('<div class="stack" style="height:'+w+'%;background:'+(colorOf[m.name]||'#334155')+'" title="'+esc(m.name)+'"></div>');
         });
@@ -6865,7 +7143,10 @@ async function loadTrend(r){
     }
     if(!stack.length) stack.push('<div class="stack" style="height:100%;background:#334155"></div>');
     const rate = x.i>0 ? (x.c/x.i*100) : 0;
-    const costLine = bm.length ? bm.slice(0,3).map(m=>esc(m.name)+' ¥'+m.cny.toFixed(2)).join(' · ') : '';
+    const costLine = bm.length ? bm.slice(0,3).map(m=>{
+      const bits=[]; if(m.cny) bits.push('¥'+m.cny.toFixed(2)); if(m.usd) bits.push('$'+m.usd.toFixed(2)); if(m.pts) bits.push('积分'+m.pts.toFixed(2));
+      return esc(m.name)+' '+(bits.join(' + ')||'—');
+    }).join(' · ') : '';
     const tip = '<div class="tip'+(xi>=N*0.7?' flip':'')+'">'+(x.d)+(x.h!=null&&isDay?' 时':'')+(x.m!=null?':'+String(x.m*5).padStart(2,'0'):'')+'<br>'+(x.r)+' 轮 · '+fmt4(x.v)+' Token<br>输入 '+fmt(x.i)+' · 输出 '+fmt(x.o)+' · 缓存 '+fmt(x.c)+'<br>命中率 <span class="rate">'+rate.toFixed(1)+'%</span>'+(x.da!=null?' · 单轮耗时 <span style="color:var(--warn)">'+fmtDur(x.da)+'</span>':'')+(x.e?' · 出错 '+x.e:'')+(costLine?'<br>'+costLine:'')+'</div>';
     const hgt = x.v>0 ? Math.max(2, x.v/maxV*100) : 0;
     const lbl = isMonth ? x.d : (x.d.length>10?x.d.slice(x.d.length-5):x.d);
@@ -7002,31 +7283,122 @@ let priceRules = [];
 let priceEditIdx = -1;
 let peakProfiles = [];
 let peakProfileIdx = -1;
+let priceQuery = '', priceFilter = 'all', priceSearchTimer = null;
+function priceVisible(r){
+  if(priceFilter==='enabled' && r.enabled===false) return false;
+  if(priceFilter==='disabled' && r.enabled!==false) return false;
+  if(priceFilter==='sync' && !r._sync) return false;
+  if(priceFilter==='manual' && r._sync) return false;
+  const q = priceQuery.trim().toLowerCase();
+  if(!q) return true;
+  return [r.name,r.model_match,r.channel_match,r.url_match,r.peak_profile].join(' ').toLowerCase().includes(q);
+}
+function priceProfileRates(r){
+  const name = r.peak_profile || (peakProfiles[0] && peakProfiles[0].name);
+  const p = peakProfiles.find(x=>x.name===name) || peakProfiles[0];
+  return p ? (p.windows||[]).map(w=>Number(w.rate)).filter(x=>x>0) : [];
+}
 async function loadPrice(){
   const d = await jget('/pricing');
   priceRules = d.rules||[];
-  peakProfiles = d.peak_profiles || [{name:'默认工作日', windows:[['09:00','12:00'],['14:00','18:00']]}];
-  $('#priceInfo').textContent = '共 ' + priceRules.length + ' 条规则 · ' + peakProfiles.length + ' 套峰谷方案';
+  peakProfiles = (d.peak_profiles || [{name:'默认工作日', windows:[{days:[1,2,3,4,5],start:'09:00',end:'12:00',rate:2}]}]).map(p=>({
+    ...p,
+    windows: (p.windows||[]).map(w => (w && typeof w==='object' && !Array.isArray(w))
+      ? {days: Array.isArray(w.days)?w.days:[], start:w.start||'09:00', end:w.end||'18:00', rate:(w.rate==null?0:Number(w.rate))}
+      : {days:[1,2,3,4,5], start:w[0]||'09:00', end:w[1]||'18:00', rate:2})
+  }));
+  $('#priceInfo').textContent = '共 ' + priceRules.length + ' 条规则 · ' + peakProfiles.length + ' 套分时方案';
   const sel = $('#peakProfileSel');
   sel.innerHTML = peakProfiles.map((p,i)=>'<option value="'+i+'">'+esc(p.name)+'</option>').join('');
   if(peakProfileIdx<0 || peakProfileIdx>=peakProfiles.length) peakProfileIdx = 0;
   sel.value = peakProfileIdx;
   $('#peakProfileName').value = peakProfiles[peakProfileIdx].name;
-  $('#peakWindows').value = peakProfiles[peakProfileIdx].windows.map(x=>x[0]+'-'+x[1]).join(',');
-  $('#peakWeekend').checked = !!peakProfiles[peakProfileIdx].weekend_peak;
-  $('#priceBody').innerHTML = priceRules.length ? '<table><thead><tr><th>启用</th><th>名称</th><th>币种</th><th>单位</th><th>URL 匹配</th><th>模型匹配</th><th>渠道匹配</th><th>峰谷方案</th><th>缓存命中(峰/谷)</th><th>未命中(峰/谷)</th><th>输出(峰/谷)</th><th style="width:110px">操作</th></tr></thead><tbody>'+
-    priceRules.map((r,i)=>'<tr'+(r.enabled===false?' style="opacity:.55"':'')+'><td><label class="sw"><input type="checkbox" '+(r.enabled!==false?'checked':'')+' onchange="priceToggle('+i+',this.checked)"><i></i></label></td><td>'+esc(r.name||'')+'</td><td>'+(r.currency==='积分'?'积分':'¥元')+'</td><td>'+esc(r.unit!==undefined?r.unit:(r.currency==='积分'?'积分':'¥'))+'</td><td>'+esc(r.url_match||'')+'</td><td>'+esc(r.model_match||'')+'</td><td>'+esc(r.channel_match||'')+'</td>'+
-    '<td>'+(r.peak_enabled===false?'恒谷':esc(r.peak_profile||'默认工作日'))+'</td>'+ '<td>'+(r.hit_peak ?? r.hit_off ?? '—')+' / '+(r.hit_off ?? r.hit_peak ?? '—')+'</td>'+ '<td>'+(r.miss_peak ?? r.miss_off ?? '—')+' / '+(r.miss_off ?? r.miss_peak ?? '—')+'</td>'+ '<td>'+(r.out_peak ?? r.out_off ?? '—')+' / '+(r.out_off ?? r.out_peak ?? '—')+'</td>'+
-    '<td><button class="btn" onclick="priceEditOpen('+i+')">编辑</button> <button class="btn" onclick="priceDel('+i+',this)">删除</button></td></tr>').join('')+'</tbody></table>'+
-    '<div class="note">匹配加权 URL=4 分、渠道名=3 分、模型=2 分（可叠加，取最高）；价格单位 元（或积分）/百万 tokens；每条规则可选自己的峰谷方案（上方方案库管理）。双币种分别累计，不与 ¥ 混算。改价/改方案后全历史费用即时重算。</div>'
-    : '<div class="note">暂无价格规则，费用显示「—」。点「＋ 添加规则」配置第一条。</div>';
+  renderPeakWindows(peakProfiles[peakProfileIdx].windows);
+
+  const rows = priceRules.map((r,i)=>({r:r,i:i})).filter(x=>priceVisible(x.r));
+  $('#priceBody').innerHTML = rows.length ? '<table><thead><tr><th>启用</th><th>名称 / 匹配</th><th>币种/单位</th><th>分时方案</th><th>计价</th><th>谷价（命中/未命中/输出）</th><th>峰价 / 倍率</th><th style="width:210px;white-space:nowrap">操作</th></tr></thead><tbody>'+
+    rows.map(({r,i})=>{
+      const isRate = !!r.use_window_rate;
+      const rates = priceProfileRates(r);
+      const pay = isRate ? ('倍率 ×'+(rates.join('/')||'—')) : (r.peak_enabled===false?'恒谷':'峰/谷价');
+      const base = [r.hit_off,r.miss_off,r.out_off].map(v=>v==null?'—':v).join(' / ');
+      const peak = isRate ? ('×'+(rates.join('/')||'—')) : [r.hit_peak,r.miss_peak,r.out_peak].map(v=>v==null?'—':v).join(' / ');
+      const bits = [];
+      if(r.model_match) bits.push('模型 '+r.model_match);
+      if(r.channel_match) bits.push('渠道 '+r.channel_match);
+      if(r.url_match) bits.push('URL '+r.url_match);
+      const meta = bits.length ? '<div class="note" style="font-size:11px;margin-top:2px">'+esc(bits.join(' · '))+'</div>' : '';
+      const curRaw = String(r.currency||'CNY').trim().toLowerCase();
+      const defUnit = (curRaw==='积分'||curRaw==='points'||curRaw==='point') ? '积分'
+                    : ((curRaw==='usd'||curRaw==='$'||curRaw==='美元'||curRaw==='dollar') ? '$' : '¥');
+      const unit = esc(r.unit!==undefined?r.unit:defUnit);
+      return '<tr'+(r.enabled===false?' style="opacity:.55"':'')+'><td><label class="sw"><input type="checkbox" '+(r.enabled!==false?'checked':'')+' onchange="priceToggle('+i+',this.checked)"><i></i></label></td>'
+        + '<td><div style="font-weight:500">'+esc(r.name||'')+'</div>'+meta+'</td>'
+        + '<td style="white-space:nowrap">'+esc(r.currency||'CNY')+' / '+unit+'</td>'
+        + '<td>'+(r.peak_enabled===false?'恒谷':esc(r.peak_profile||'默认工作日'))+'</td>'
+        + '<td style="white-space:nowrap">'+esc(pay)+'</td>'
+        + '<td style="font-variant-numeric:tabular-nums;white-space:nowrap">'+esc(base)+'</td>'
+        + '<td style="font-variant-numeric:tabular-nums;white-space:nowrap">'+esc(peak)+'</td>'
+        + '<td style="white-space:nowrap"><button class="btn" data-pe="'+i+'">编辑</button> <button class="btn" data-pc="'+i+'">复制</button> <button class="btn" data-pt="'+i+'">试算</button> <button class="btn" onclick="priceDel('+i+',this)">删除</button></td></tr>';
+    }).join('')+'</tbody></table>'+
+    '<div class="note">匹配加权 URL=4 分、渠道名=3 分、模型=2 分（可叠加，取最高）；价格单位 元（或积分）/百万 tokens。勾选「按窗口倍率」时：高峰价 = 谷价 × 窗口倍率；不勾则用旧版峰/谷价。双币种分别累计，不与 ¥ 混算。改价/改方案后全历史费用即时重算。</div>'
+    : '<div class="note">'+(priceRules.length?'没有符合筛选条件的规则':'暂无价格规则，费用显示「—」。点「＋ 添加规则」配置第一条。')+'</div>';
+}
+
+function renderPeakWindows(wins){
+  const box = $('#peakWindowsList');
+  if(!box) return;
+  box.innerHTML = (wins||[]).map((w,i)=>{
+    const days = (w.days&&w.days.length)? w.days.join(','): '';
+    return '<div class="pw-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:6px 8px">'
+      + '<span style="color:var(--dim);font-size:11px">星期</span>'
+      + '<input data-k="days" value="'+esc(days)+'" placeholder="1-5,0,6" style="width:90px;background:var(--card);border:1px solid var(--line);border-radius:6px;color:var(--fg);padding:4px 6px;font-size:12px">'
+      + '<input data-k="start" value="'+esc(w.start||'09:00')+'" style="width:60px;background:var(--card);border:1px solid var(--line);border-radius:6px;color:var(--fg);padding:4px 6px;font-size:12px">'
+      + '<span style="color:var(--dim)">–</span>'
+      + '<input data-k="end" value="'+esc(w.end||'18:00')+'" style="width:60px;background:var(--card);border:1px solid var(--line);border-radius:6px;color:var(--fg);padding:4px 6px;font-size:12px">'
+      + '<span style="color:var(--dim)">×</span>'
+      + '<input data-k="rate" type="number" min="0.001" max="1000" step="0.1" value="'+(w.rate==null||w.rate===0?2:Number(w.rate))+'" style="width:70px;background:var(--card);border:1px solid var(--line);border-radius:6px;color:var(--fg);padding:4px 6px;font-size:12px">'
+      + '<button class="btn" data-pw-del="'+i+'">删除</button></div>';
+  }).join('');
+}
+function readPeakWindows(){
+  const rows = [...document.querySelectorAll('#peakWindowsList .pw-row')];
+  const out = [];
+  for(const row of rows){
+    const get = k => row.querySelector('[data-k="'+k+'"]').value.trim();
+    const start = get('start'), end = get('end');
+    const tm = /^(\d{1,2}):(\d{2})$/.exec(start), te = /^(\d{1,2}):(\d{2})$/.exec(end);
+    if(!tm || !te){ dtoast('时间格式应为 HH:MM'); return null; }
+    const sh=+tm[1], sm=+tm[2], eh=+te[1], em=+te[2];
+    if(sh>23||sm>59||eh>24||em>59||(eh===24&&em!==0)){ dtoast('时间超出范围'); return null; }
+    if(sh*60+sm === eh*60+em){ dtoast('开始和结束不能相同'); return null; }
+    const days = get('days').replace(/，/g,',').split(',').map(s=>s.trim()).filter(Boolean);
+    const ds = new Set();
+    for(const d of days){
+      if(d.includes('-')){
+        const [a,b]=d.split('-').map(Number);
+        if(!(a>=0&&a<=6&&b>=a&&b<=6)){ dtoast('星期范围 0-6'); return null; }
+        for(let x=a;x<=b;x++) ds.add(x);
+      } else {
+        const n=Number(d);
+        if(!(n>=0&&n<=6)){ dtoast('星期范围 0-6'); return null; }
+        ds.add(n);
+      }
+    }
+    const rate = Number(get('rate'));
+    if(!(rate>0 && rate<=1000)){ dtoast('倍率需大于 0 且不超过 1000'); return null; }
+    out.push({days:[...ds].sort(), start, end, rate: Math.round(rate*1000)/1000});
+    if(out.length>8){ dtoast('最多 8 条分时窗口'); return null; }
+  }
+  if(!out.length){ dtoast('至少一条分时窗口'); return null; }
+  return out;
 }
 const PRICE_FIELDS = [
   ['name','规则名称','如 DeepSeek V4-Flash（官方价）'],
   ['url_match','URL 匹配（可选）','api.deepseek.com'],
   ['model_match','模型匹配（可选）','flash'],
   ['channel_match','渠道匹配（可选）','deepseek'],
-  ['currency','币种','CNY=人民币计价；填 积分 则按积分计价（与 ¥ 分开累计，永不混算）'],
+  ['currency','币种','CNY=人民币；填 积分 按积分；填 USD/美元 按美元（三种分别累计，永不混算）'],
   ['unit','显示单位(留空=无单位)','仅影响展示：如 ¥ / 元 / $ / 积分。币种决定计价口径，单位只是显示符号，两者独立'],
   ['hit_peak','缓存命中·峰时价','0.10'],
   ['hit_off','缓存命中·谷时价','0.05'],
@@ -7039,9 +7411,62 @@ function priceFieldHtml(f){
   return '<div style="margin-bottom:10px"><label style="display:block;font-size:12px;color:var(--dim);margin-bottom:4px">'+esc(f[1])+'</label>'+
     '<input id="pf_'+f[0]+'" style="width:100%;box-sizing:border-box;background:var(--inset);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:7px 10px;font-size:13px" placeholder="'+esc(f[2])+'"></div>';
 }
+$('#priceSearch').oninput = ()=>{
+  priceQuery = $('#priceSearch').value || '';
+  clearTimeout(priceSearchTimer);
+  priceSearchTimer = setTimeout(()=>loadPrice(), 200);
+};
+$('#priceFilter').onchange = ()=>{ priceFilter = $('#priceFilter').value || 'all'; loadPrice(); };
+async function saveRulesNow(){
+  try{
+    const r = await fetch(API+'/pricing-config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({rules:priceRules})}).then(x=>x.json());
+    if(r.ok){ loadPrice(); loadOv(); return true; }
+    dtoast('保存失败：'+(r.msg||'未知错误'));
+  }catch(e){ dtoast('保存失败：网络错误'); }
+  return false;
+}
+function showPriceTest(i, ruleName){
+  const panel = $('#priceTestPanel');
+  panel.style.display = 'block';
+  panel.innerHTML = '<div style="color:var(--dim)">正在用最近记录试算「'+esc(ruleName||'')+'」…</div>';
+  fetch(API+'/pricing-test?i='+i, {cache:'no-store'}).then(r=>r.json()).then(d=>{
+    if(!d || !d.ok){ panel.innerHTML = '<span style="color:var(--err)">试算失败：'+esc((d&&d.msg)||'未知错误')+'</span>'; return; }
+    if(!d.total){ panel.innerHTML = '<span style="color:var(--dim)">最近 40 条记录里没有命中这条规则——检查模型/渠道/URL 匹配条件。</span>'; return; }
+    panel.innerHTML = '<div style="margin-bottom:6px">最近记录命中 <b>'+d.total+'</b> 条，显示最后 '+d.items.length+' 条：</div>'
+      + '<table><thead><tr><th>时间</th><th>模型</th><th>渠道</th><th>Host</th><th>输入</th><th>输出</th><th>缓存</th><th>费用</th></tr></thead><tbody>'
+      + d.items.map(x=>'<tr><td>'+esc(x.t)+'</td><td>'+esc(x.m)+'</td><td>'+esc(x.ch)+'</td><td>'+esc(x.h||'')+'</td><td>'+fmt(x.i)+'</td><td>'+fmt(x.o)+'</td><td>'+fmt(x.c)+'</td><td>'+(x.amt==null?'—':esc(x.amt+' '+(x.cur||'')))+'</td></tr>').join('')
+      + '</tbody></table>';
+  }).catch(()=>{ panel.innerHTML = '<span style="color:var(--err)">试算失败：网络错误</span>'; });
+}
+document.addEventListener('click', ev=>{
+  const target = ev.target && ev.target.closest ? ev.target.closest('[data-pe],[data-pc],[data-pt]') : null;
+  if(!target) return;
+  ev.preventDefault();
+  if(target.hasAttribute('data-pe')){
+    const idx = parseInt(target.getAttribute('data-pe'), 10);
+    try{ priceEditOpen(idx); }
+    catch(err){ console.error('[token_stats] priceEditOpen failed', err, priceRules[idx]); dtoast('编辑失败：'+((err&&err.message)||err)); }
+    return;
+  }
+  if(target.hasAttribute('data-pc')){
+    const idx = parseInt(target.getAttribute('data-pc'), 10);
+    const src = priceRules[idx];
+    if(!src) return;
+    const copy = JSON.parse(JSON.stringify(src));
+    copy.name = (copy.name || '规则') + ' 副本';
+    delete copy._sync; delete copy._provider;
+    priceRules.splice(idx+1, 0, copy);
+    saveRulesNow();
+    return;
+  }
+  if(target.hasAttribute('data-pt')){
+    const idx = parseInt(target.getAttribute('data-pt'), 10);
+    showPriceTest(idx, priceRules[idx] && priceRules[idx].name);
+  }
+});
 function priceEditOpen(i){
   priceEditIdx = i;
-  const r = (i>=0 && priceRules[i]) ? priceRules[i] : {name:'',currency:'CNY',peak_enabled:true};
+  const r = (i>=0 && priceRules[i]) ? priceRules[i] : {name:'',currency:'CNY',peak_enabled:true,use_window_rate:true};
   const pe = r.peak_enabled !== undefined ? r.peak_enabled : true; // 旧规则无该字段按启用处理
   $('#priceEditTitle').textContent = i>=0 ? '编辑价格规则' : '添加价格规则';
   let html = priceFieldHtml(PRICE_FIELDS[0]);
@@ -7050,6 +7475,10 @@ function priceEditOpen(i){
     '<option value="0"'+(pe?'':' selected')+'>不启用（全天按谷价）</option></select></div>';
   html += '<div style="margin-bottom:10px"><label style="display:block;font-size:12px;color:var(--dim);margin-bottom:4px">峰谷方案</label><select id="pf_peak_profile" style="width:100%;background:var(--inset);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:7px 10px;font-size:13px">'+
     peakProfiles.map(p=>'<option value="'+esc(p.name)+'"'+(r.peak_profile===p.name?' selected':'')+'>'+esc(p.name)+'</option>').join('')+'</select></div>';
+  html += '<div style="margin-bottom:10px;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:8px 10px">'+
+    '<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--fg);cursor:pointer">'+
+    '<input type="checkbox" id="pf_use_window_rate" style="accent-color:var(--acc)"> 按窗口倍率计价（高峰价 = 谷价 × 倍率）</label>'+
+    '<div style="color:var(--dim);font-size:11px;margin-top:3px">勾选后只用下面三个谷价；不勾则使用旧版峰/谷两套价。</div></div>';
   html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">';
   PRICE_FIELDS.slice(1).forEach(f=>{ html += priceFieldHtml(f); });
   html += '</div>';
@@ -7060,9 +7489,20 @@ function priceEditOpen(i){
     const v = r[f[0]];
     if(v!=null && v!=='') $('#pf_'+f[0]).value = v;
   });
+  const uwr = $('#pf_use_window_rate');
+  uwr.checked = !!r.use_window_rate;
+  const applyRateMode = ()=>{
+    ['hit_peak','miss_peak','out_peak'].forEach(k=>{
+      const el = $('#pf_'+k); if(el && el.closest('div')) el.closest('div').style.display = uwr.checked ? 'none' : '';
+    });
+    if(uwr.checked) $('#pf_peak_enabled').value = '1';
+  };
+  uwr.onchange = applyRateMode;
+  applyRateMode();
   $('#pf_cancel').onclick = ()=>{ $('#priceEditor').style.display='none'; };
   $('#pf_save').onclick = async ()=>{
-    const item = {name:$('#pf_name').value.trim(), peak_enabled:$('#pf_peak_enabled').value==='1'};
+    const item = {name:$('#pf_name').value.trim(), peak_enabled:($('#pf_use_window_rate').checked || $('#pf_peak_enabled').value==='1')};
+    if($('#pf_use_window_rate').checked) item.use_window_rate = true;
     const pp = $('#pf_peak_profile');
     if(pp && pp.value) item.peak_profile = pp.value;
     if(!item.name){ dtoast('请填写规则名称'); return; }
@@ -7151,47 +7591,94 @@ $('#priceSync').onclick = async ()=>{
   };
 };
 $('#priceEditClose').onclick = ()=>{ $('#priceEditor').style.display='none'; };
-function parseWindows(raw){
-  const parts = raw.split(',').map(s=>s.trim()).filter(Boolean);
-  const windows = [];
-  let bad = false;
-  parts.forEach(p=>{
-    const m = p.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
-    if(!m){ bad = true; return; }
-    const sh=+m[1], sm=+m[2], eh=+m[3], em=+m[4];
-    if(sh>23||sm>59||eh>23||em>59||sh*60+sm>=eh*60+em){ bad = true; return; }
-    windows.push([String(sh).padStart(2,'0')+':'+String(sm).padStart(2,'0'), String(eh).padStart(2,'0')+':'+String(em).padStart(2,'0')]);
-  });
-  return bad ? null : windows;
-}
 async function saveProfiles(){
   const r = await fetch(API+'/pricing-profiles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({profiles:peakProfiles})}).then(x=>x.json());
   if(r.ok){ loadPrice(); loadOv(); }
   else dtoast('保存失败：'+(r.msg||'未知错误'));
 }
+function renderProfileEditor(){
+  const p = peakProfiles[peakProfileIdx];
+  if(!p) return;
+  const nameEl = $('#peakProfileName');
+  nameEl.value = p.name;
+  nameEl.readOnly = false;
+  nameEl.title = '改名保存时会同步更新引用它的规则';
+  renderPeakWindows(p.windows || []);
+}
 $('#peakProfileSel').onchange = ()=>{
   peakProfileIdx = parseInt($('#peakProfileSel').value,10);
-  $('#peakProfileName').value = peakProfiles[peakProfileIdx].name;
-  $('#peakWindows').value = peakProfiles[peakProfileIdx].windows.map(x=>x[0]+'-'+x[1]).join(',');
-  $('#peakWeekend').checked = !!peakProfiles[peakProfileIdx].weekend_peak;
+  renderProfileEditor();
 };
+$('#peakWindowAdd').onclick = ()=>{
+  const p = peakProfiles[peakProfileIdx];
+  if(!p) return;
+  p.windows = (p.windows||[]).concat([{days:[1,2,3,4,5], start:'09:00', end:'12:00', rate:2}]);
+  renderPeakWindows(p.windows);
+};
+document.addEventListener('click', ev=>{
+  const b = ev.target && ev.target.closest && ev.target.closest('[data-pw-del]');
+  if(!b) return;
+  ev.preventDefault();
+  const idx = parseInt(b.getAttribute('data-pw-del'),10);
+  const wins = readPeakWindowsSoft();
+  if(!wins) return;
+  wins.splice(idx,1);
+  renderPeakWindows(wins);
+});
+function readPeakWindowsSoft(){
+  // 删除时允许暂时 0 条，仅收集当前行、不做完整性校验
+  const rows = [...document.querySelectorAll('#peakWindowsList .pw-row')];
+  return rows.map(row=>{
+    const get = k => row.querySelector('[data-k="'+k+'"]').value.trim();
+    const days = get('days').replace(/，/g,',').split(',').map(s=>s.trim()).filter(Boolean);
+    const ds = new Set();
+    for(const d of days){
+      if(d.includes('-')){
+        const [a,b] = d.split('-').map(Number);
+        if(a>=0&&a<=6&&b>=a&&b<=6) for(let x=a;x<=b;x++) ds.add(x);
+      } else { const n=Number(d); if(n>=0&&n<=6) ds.add(n); }
+    }
+    return {days:[...ds].sort(), start:get('start'), end:get('end'), rate:Number(get('rate'))||2};
+  });
+}
 $('#peakWindowsSave').onclick = async ()=>{
-  const w = parseWindows($('#peakWindows').value);
-  if(!w){ dtoast('格式错误：请用 09:00-12:00,14:00-18:00 格式，且结束须晚于开始'); return; }
-  peakProfiles[peakProfileIdx].windows = w;
-  if($('#peakWeekend').checked) peakProfiles[peakProfileIdx].weekend_peak = true;
-  else delete peakProfiles[peakProfileIdx].weekend_peak;
+  const w = readPeakWindows();
+  if(!w) return;
+  const p = peakProfiles[peakProfileIdx];
+  const newName = $('#peakProfileName').value.trim();
+  if(!newName){ dtoast('请填写方案名'); return; }
+  if(newName !== p.name && peakProfiles.some(x=>x.name===newName)){ dtoast('方案名已存在'); return; }
+  if(newName !== p.name){
+    const oldName = p.name;
+    p.name = newName;
+    const changed = priceRules.filter(r=>r.peak_profile===oldName);
+    changed.forEach(r=>{ r.peak_profile = newName; });
+    try{
+      const rr = await fetch(API+'/pricing-config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({rules:priceRules})}).then(x=>x.json());
+      if(!rr.ok){
+        p.name = oldName; changed.forEach(r=>{ r.peak_profile = oldName; });
+        dtoast('规则引用更新失败：'+(rr.msg||'未知错误')); return;
+      }
+    }catch(e){ p.name = oldName; changed.forEach(r=>{ r.peak_profile = oldName; }); dtoast('规则引用更新失败：网络错误'); return; }
+  }
+  p.windows = w;
+  delete p.weekend_peak;
   await saveProfiles();
 };
 $('#peakProfileAdd').onclick = ()=>{
-  const name = ($('#peakProfileName').value.trim() || ('方案'+(peakProfiles.length+1)));
-  if(peakProfiles.some(p=>p.name===name)){ dtoast('方案名已存在'); return; }
-  peakProfiles.push({name:name, windows:[['09:00','12:00'],['14:00','18:00']]});
+  const typed = $('#peakProfileName').value.trim();
+  const cur = peakProfiles[peakProfileIdx] && peakProfiles[peakProfileIdx].name;
+  let name = (typed && typed !== cur && !peakProfiles.some(p=>p.name===typed)) ? typed : '';
+  if(!name){
+    let n = peakProfiles.length + 1;
+    while(peakProfiles.some(p=>p.name===('方案'+n))) n++;
+    name = '方案' + n;
+  }
+  peakProfiles.push({name:name, windows:[{days:[1,2,3,4,5], start:'09:00', end:'12:00', rate:2}]});
   peakProfileIdx = peakProfiles.length-1;
   $('#peakProfileSel').innerHTML = peakProfiles.map((p,i)=>'<option value="'+i+'">'+esc(p.name)+'</option>').join('');
   $('#peakProfileSel').value = peakProfileIdx;
-  $('#peakProfileName').value = name;
-  $('#peakWindows').value = '09:00-12:00,14:00-18:00';
+  renderProfileEditor();
   saveProfiles();
 };
 $('#peakProfileDel').onclick = async (ev)=>{
@@ -7371,13 +7858,9 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
   // 经 body::before 叠层绘制（400ms 淡入过渡）
   const paintBg = url => {
     curBgUrl = url ? String(url) : '';
-    const el = $('#bgImg');
-    if(el){
-      // 直接用 <img> 承载背景：不经过 CSS url(blob:)，不会被 iframe 的 CSP 拦掉
-      if(url && el.src !== url) el.setAttribute('src', url);
-      if(!url) el.removeAttribute('src');
-    }
-    document.body.style.setProperty('--userbg', 'none');
+    // 回到 1.4.x 的绘制方式：CSS 变量 + body::before。
+    // 现在的 URL 是"公开随机 key 图"（/bg-img?k=），不再需要登录态，也不经过 blob。
+    document.body.style.setProperty('--userbg', url ? 'url("'+url+'")' : 'none');
     document.body.classList.toggle('hasbg', !!url);
   };
   const setSkinIcon = on => {
@@ -7392,19 +7875,15 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
   };
   // 在线图：先 fetch /bg-random?meta=1（走 WebUI 的鉴权桥）拿"公开图片 URL"，
-  // 再交给 <img> 加载。这样 iframe 里的 <img> 不需要带 Authorization，
-  // 也避开了 CSP 对 blob: 的限制；服务端仍会把同一份字节落库给下载用。
+  // 再交给 CSS background 绘制（1.4.x 同款）。这样 iframe 里的图片请求不需要
+  // Authorization，也避开部分 WebView 对 blob:/跨域 CSS 图的限制。
   const loadOnline = async ()=>{
     if(!bgCfg.enabled){ paintBg(''); setSkinIcon(false); return; }
-    const el = $('#bgImg');
-    if(!el) return;
     const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
     const fail = ()=>{
       if(bgTry < 4){ bgTry++; loadOnline(); return; }
       bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
     };
-    el.onload = ()=>{ bgTry = 0; paintBg(el.src || ''); setSkinIcon(true); };
-    el.onerror = fail;
     try{
       const r = await fetch(API + '/bg-random?meta=1&t=' + Date.now() + '&n=' + bgTry
                             + '&o=' + o + (r18On() ? '&r18=1' : ''), {cache:'no-store'});
@@ -7412,8 +7891,9 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
       const j = await r.json();
       if(!j || !j.url) throw new Error('no url');
       curBgFile = j.file || '';
-      if(el.src !== j.url) el.setAttribute('src', j.url);
-      else paintBg(j.url);
+      bgTry = 0;
+      paintBg(j.url);
+      setSkinIcon(true);
     }catch(e){ fail(); }
   };
   const rotate = (fn, sec)=>{
