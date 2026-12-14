@@ -1,9 +1,9 @@
 {
   "plugin_id": "KiraAI_token_stats_plugin",
   "display_name": "Token 用量统计",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "author": "爱奈丽+znq19",
-  "description": "Know exactly where your tokens and your money go. Per-round logging (input/output/cached tokens, hit rate, latency) with live cost estimation — peak/off-peak rules, dual currency, and editing one rule re-prices all history instantly. Six-type API balance monitoring (auto-probe/custom/New-API/wallet/daily/rolling) with anchor calibration, plus threshold alerts on balance, tokens or cost. Check it four ways: WebUI dashboard with sparklines and trend drill-down, draggable floating widget, natural-language bot tools (can send a rendered overview image), custom commands.",
+  "description": "See at a glance how many tokens and how much credit every chat burns. Price rules sync automatically from models.dev — the same catalog Magpie uses. It warns you before your balance runs out, and you can check everything from the dashboard, floating widget or by asking the bot.",
   "repo": "https://github.com/znq19/KiraAI_token_stats_plugin",
   "icon": "icon.svg",
   "icon-dark": "icon-dark.svg",
@@ -18,7 +18,7 @@
   "locales": {
     "zh": {
       "display_name": "Token 用量统计",
-      "description": "token 和钱花在哪，一清二楚。逐轮记录输入/输出/缓存 tokens、命中率与耗时，按峰谷价+双币种实时算钱——改一条价格规则，全部历史立即重算。6 类余额监测（自动探测/自定义接口/New-API/钱包扣减/每日重置/滚存积分）支持对表校准，余额·tokens·费用达阈值自动预警（可让 bot 主动开口告诉你）。四个入口随手看：WebUI 看板（KPI 走势 + 趋势下钻 + 会话级统计）、可拖动悬浮挂件、bot 自然语言问答（能直接发概览图）、自定义命令。"
+      "description": "每聊一句花了多少 token、多少额度，一眼看清；自动从 Magpie 同源的 models.dev 获取最新价格规则。余额快用完时会主动提醒，看板、悬浮挂件、直接问 bot 都能查。"
     }
   }
 }

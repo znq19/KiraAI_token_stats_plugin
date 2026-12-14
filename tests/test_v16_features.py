@@ -608,18 +608,8 @@ def main():
     # ── 24. 侧边栏背景必须用 <img> 层（CSP 可能禁 blob:）──
     html24 = m._DASHBOARD_HTML
     check("24 页面有背景 img 层", '<img id="bgImg"' in html24)
-    check("24 背景由 img 直接加载代理地址", "el.setAttribute('src', API + q)" in html24)
+    check("24 背景通过 meta 拿公开地址", "/bg-random?meta=1" in html24 and "j.url" in html24)
     check("24 下载目标取当前图", "curBgUrl.startsWith('data:')" in html24 or "src.startsWith('data:')" in html24)
-
-    # ── 25. 概览页图表：/stats 带 recent/hoursToday，页面有容器与绘制函数 ──
-    p25 = make_plugin()
-    stats25 = asyncio.run(p25.api_stats())
-    check("25 /stats 返回 recent", isinstance(stats25.get("recent"), list), type(stats25.get("recent")))
-    check("25 /stats 返回 hoursToday", isinstance(stats25.get("hoursToday"), list), type(stats25.get("hoursToday")))
-    html25 = m._DASHBOARD_HTML
-    check("25 概览有最近轮次图容器", 'id="chartRecent"' in html25)
-    check("25 概览有按小时图容器", 'id="chartHours"' in html25)
-    check("25 有组合图绘制函数", "function drawCombo(" in html25 and "function drawOvCharts(" in html25)
 
     # ── 26. 首页组件：最近请求 / 今日按小时 两张图 ──
     p26 = make_plugin()

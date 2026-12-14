@@ -1026,6 +1026,7 @@ class TokenStatsPlugin(BasePlugin):
         self._bg_last_served = ""   # 最近一次通过 /bg-random 下发给浏览器的图（下载用）
         self._bg_served: dict[str, float] = {}   # 近期下发过的图 URL → 时间（下载校验，防货不对版/SSRF）
         self._bg_tokens: dict[str, str] = {}     # 下发请求的 t= → 库文件名（同 URL 多张时精确下载）
+        self._bg_keys: dict[str, dict] = {}      # /bg-img?k= 一次性随机 key → {file,url,at}
         self._bg_file_for = ""      # 背景库里最近那张图对应的原始 URL
         self._bg_last_file: Path | None = None   # 背景图本地缓存（工具结果/下载用）
 
@@ -4480,10 +4481,6 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             "costs": costs,
             "errors": errors,
             "balance": bal_summary,
-            # 概览页图表：最近 20 轮（按请求）+ 今日 24 小时（按时段）
-            "recent": list(self._recent_recs),
-            "hoursToday": [{"h": i, **h} for i, h in
-                           enumerate(self._hours.get(today, []) or []) if h],
         }
 
     @register.api(method="GET", path="/history", auth=True)
@@ -5067,6 +5064,28 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             for k in list(self._bg_tokens)[:len(self._bg_tokens) - 128]:
                 self._bg_tokens.pop(k, None)
 
+    def _bg_remember_key(self, file_name: str, url: str) -> str:
+        """为公开图片端点生成随机 key（16 hex），只映射到库内文件。"""
+        key = os.urandom(8).hex()
+        self._bg_keys[key] = {"file": file_name, "url": url, "at": time.time()}
+        if len(self._bg_keys) > 256:
+            for k in sorted(self._bg_keys, key=lambda x: self._bg_keys[x]["at"])[:len(self._bg_keys) - 256]:
+                self._bg_keys.pop(k, None)
+        cut = time.time() - 7200
+        for k in [k for k, v in self._bg_keys.items() if v.get("at", 0) < cut]:
+            self._bg_keys.pop(k, None)
+        return key
+
+    def _bg_key_file(self, key: str) -> Path | None:
+        ent = self._bg_keys.get(str(key or ""))
+        if not ent:
+            return None
+        if time.time() - float(ent.get("at", 0)) > 7200:
+            self._bg_keys.pop(key, None)
+            return None
+        fp = self._bg_lib_dir() / str(ent.get("file") or "")
+        return fp if fp.exists() else None
+
     def _bg_mark_served(self, url: str) -> None:
         """记录"这张图确实由我们下发过"，供 /bg-file 校验。只留最近 64 个。"""
         if not url:
@@ -5080,6 +5099,24 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
         for k, t in list(self._bg_served.items()):
             if now - t > 7200:
                 self._bg_served.pop(k, None)
+
+    @register.api(method="GET", path="/bg-img", auth=False)
+    async def api_bg_img(self, request: Request):
+        """公开随机 key 图片端点：只服务 /bg-random?meta=1 返回过的 key。
+
+        WebUI 开了登录鉴权时，iframe 里的 <img> 带不上 Authorization（1.4.x 直接用
+        外网直链，所以没这个问题）；这里用不可猜的随机 key 暴露"当前这张"，
+        既不需要登录态，也不允许遍历背景库。
+        """
+        key = request.query_params.get("k") or ""
+        fp = self._bg_key_file(key)
+        if fp is None:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        ext = (fp.suffix or ".jpg").lstrip(".").lower()
+        ctype = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+                 "webp": "image/webp", "gif": "image/gif"}.get(ext, "image/jpeg")
+        return Response(content=fp.read_bytes(), media_type=ctype,
+                        headers={"Cache-Control": "no-store"})
 
     async def api_bg_file(self, request: Request):
         """下载「当前这张」背景图：自定义图直接给文件，在线图源服务端代取一次。
@@ -5240,6 +5277,21 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
         if not url:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
         self._bg_mark_served(url)
+        if str(q.get("meta", "")).lower() in ("1", "true", "yes"):
+            # 给插件页/iframe 用：返回"公开图片 URL"，<img> 不需要登录态也能加载。
+            data, ctype = await self._download_bg(url)
+            if data:
+                saved = self._save_bg_data(data, ctype, url)
+                self._bg_last_served = url
+                self._bg_file_for = url if saved else ""
+                if saved:
+                    key = self._bg_remember_key(saved.name, url)
+                    self._bg_remember_token(str(q.get("t", "") or ""), saved.name)
+                    return {"url": f"/api/plugin/{PLUGIN_ID}/bg-img?k={key}",
+                            "file": saved.name, "source": url}
+            # 服务端抓不到：退回图源直链（由浏览器加载），至少还能显示
+            self._bg_last_served = url
+            return {"url": url, "file": "", "source": url}
         if str(q.get("redirect", "")).lower() in ("1", "true", "yes"):
             # 无下载需求的展示位（首页卡片）：走 302，省服务端带宽
             return RedirectResponse(url, status_code=302, headers={
@@ -6377,8 +6429,6 @@ tr.cur td{background:rgba(52,211,153,.07)}
 .trend .tip.flip{left:auto;right:0;transform:none}
 .legend{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--dim)}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
-.chartBox{width:100%;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:110px}.chartBox svg{width:100%;height:auto;display:block}
-.chartBox .empty{padding:22px 0;text-align:center;color:var(--dim);font-size:12px}
 </style>
 </head>
 <body>
@@ -6415,13 +6465,9 @@ tr.cur td{background:rgba(52,211,153,.07)}
 <div class="panel on" id="p-ov">
   <div class="snapshot" id="snap"></div>
   <div class="cards" id="cards"><div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
-  <div class="grid2" id="ovCharts">
-    <div class="box"><h3>最近 20 轮 <span class="note" style="float:right">柱=总量 · 线=缓存命中率</span></h3><div id="chartRecent" class="chartBox"></div></div>
-    <div class="box"><h3>今日按小时 <span class="note" style="float:right">柱=总量 · 线=缓存命中率</span></h3><div id="chartHours" class="chartBox"></div></div>
-  </div>
   <div class="grid2">
     <div class="box" id="histBox"><h3>按天历史</h3><div id="hist"></div></div>
-    <div class="box" id="hourBox"><h3>今日按小时明细 <span class="note" style="float:right">点击小时柱下钻最近记录</span></h3><div id="hours"></div></div>
+    <div class="box" id="hourBox"><h3>今日按小时 <span class="note" style="float:right">点击小时柱下钻最近记录</span></h3><div id="hours"></div></div>
   </div>
 </div>
 
@@ -6669,62 +6715,6 @@ async function loadOv(){
     const ua = $('#updAt'); if(ua) ua.textContent = '更新失败';
   }
 }
-// 概览双图：柱=总量，折线=缓存命中率（按请求 / 按时段）
-function drawCombo(el, pts, opt){
-  if(!el) return;
-  opt = opt || {};
-  const n = pts.length;
-  if(!n){ el.innerHTML = '<div class="empty">暂无数据</div>'; return; }
-  const W=600, H=170, L=40, R=30, T=12, B=26;
-  const pw=W-L-R, ph=H-T-B;
-  const maxV = Math.max(1, ...pts.map(p=>p.v||0));
-  const gap = pw/n, bw = Math.max(2, gap*0.62);
-  const bars=[], line=[], dots=[], labels=[];
-  pts.forEach((p,i)=>{
-    const x = L + i*gap + (gap-bw)/2;
-    const h = (p.v||0)/maxV*ph;
-    const y = T + ph - h;
-    const last = i===n-1;
-    bars.push('<rect x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2.5" fill="'+(last?'#bae6fd':'#38bdf8')+'" opacity="'+(p.v?0.9:0.16)+'"><title>'+esc(p.tip||'')+'</title></rect>');
-    const cx = x + bw/2;
-    if(p.hit!=null){
-      const yy = T + ph*(1-Math.max(0,Math.min(1,p.hit)));
-      line.push([cx,yy]);
-      dots.push('<circle cx="'+cx.toFixed(1)+'" cy="'+yy.toFixed(1)+'" r="2.2" fill="#0f172a" stroke="#c4b5fd" stroke-width="1.5"><title>'+esc(p.tip||'')+'</title></circle>');
-    } else line.push(null);
-    const lb = opt.xLabel ? opt.xLabel(i,n,p) : '';
-    if(lb) labels.push('<text x="'+cx.toFixed(1)+'" y="'+(H-8)+'" text-anchor="middle" font-size="9" fill="rgba(148,163,184,.8)">'+esc(lb)+'</text>');
-  });
-  const segs=[]; let cur=[];
-  for(const pt of line){ if(pt) cur.push(pt); else { if(cur.length>1) segs.push(cur); cur=[]; } }
-  if(cur.length>1) segs.push(cur);
-  const lines = segs.map(sg=>'<polyline points="'+sg.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)).join(' ')+'" fill="none" stroke="#c4b5fd" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>').join('');
-  let grid='';
-  [0,0.5,1].forEach(f=>{
-    const y = T + ph*(1-f);
-    grid += '<line x1="'+L+'" y1="'+y+'" x2="'+(W-R)+'" y2="'+y+'" stroke="rgba(148,163,184,.16)" stroke-dasharray="3 4"/>';
-    grid += '<text x="'+(W-R+4)+'" y="'+(y+3)+'" font-size="9" fill="rgba(148,163,184,.7)">'+(f*100)+'%</text>';
-  });
-  el.innerHTML = '<svg viewBox="0 0 '+W+' '+H+'">'+grid+bars.join('')+lines+dots.join('')+labels.join('')+'</svg>';
-}
-function drawOvCharts(d){
-  const recent = (d.recent||[]).slice(-20);
-  drawCombo($('#chartRecent'), recent.map(r=>({
-    v: r.v||0,
-    hit: (r.i>0 ? (r.c||0)/r.i : null),
-    tip: (r.t||'')+' · 总量 '+fmt(r.v||0)+' · 输入 '+fmt(r.i||0)+' · 输出 '+fmt(r.o||0)+' · 缓存 '+fmt(r.c||0),
-    label: (r.t||'').slice(11,16)
-  })), {xLabel:(i,n,p)=> (i % Math.max(1,Math.ceil(n/6)) === 0 ? p.label : '')});
-  const hs = d.hoursToday||[];
-  const by = {}; hs.forEach(x=>{ by[x.h] = x; });
-  const arr = [];
-  for(let h=0; h<24; h++){
-    const x = by[h]||{};
-    arr.push({v:x.v||0, hit:(x.i>0?(x.c||0)/x.i:null),
-      tip: h+':00 · 总量 '+fmt(x.v||0)+' · 输入 '+fmt(x.i||0)+' · 缓存 '+fmt(x.c||0)+' · 命中 '+(x.i?((x.c||0)/x.i*100).toFixed(1)+'%':'—')});
-  }
-  drawCombo($('#chartHours'), arr, {xLabel:(i)=> (i%3===0 || i===23) ? String(i) : ''});
-}
 async function _loadOvInner(){
   const d = await jget('/stats');
   $('#dot').style.boxShadow = '';
@@ -6772,7 +6762,6 @@ async function _loadOvInner(){
     cards.push({k:'errTool', cls:'errbox', html:'<div class="k">工具结果失败</div><div class="d">'+tt+'</div>'});
   }
   renderCards(cards);
-  drawOvCharts(d);
   loadHist(hist); loadHours();
 }
 // M1：cards 按 data-k 增量更新——内容签名未变不动 DOM，避免轮询全量 innerHTML 重建
@@ -7374,7 +7363,7 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
 // 随机背景：多图源自动降级（服务端 /bg-random 选源）+ 自定义背景池（与挂件共享 localStorage）
 (function(){
   const BG_KEY = 'tsWidgetSkinBg', CBG_KEY = 'tsWidgetCustomBg', R18_KEY = 'tsWidgetR18';
-  let bgTimer = null, bgTry = 0, curBgUrl = '';   // 当前真正显示的那张（下载必须与之一致）
+  let bgTimer = null, bgTry = 0, curBgUrl = '', curBgFile = '';   // 当前这张的 URL / 库文件名
   // 服务端配置：是否允许 R18、轮换间隔（改配置后刷新页面即生效，无需重启）
   let bgCfg = {enabled:true, r18_allowed:false, interval:60};
   const customPool = ()=>{ try{ return JSON.parse(localStorage.getItem(CBG_KEY)||'[]'); }catch(e){ return []; } };
@@ -7402,22 +7391,30 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     b.classList.toggle('on', r18On());
     b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
   };
-  // 在线图：/bg-random 默认服务端代理下发（返回图片字节），<img> 直接加载。
-  // 不用 fetch→blob：部分 WebUI 的 iframe CSP 不允许 blob:，会导致"组件能显示、
-  // 侧边栏页面却没有背景"。图加载失败就换源（n 递增），4 次仍失败 → 纯色。
-  const loadOnline = ()=>{
+  // 在线图：先 fetch /bg-random?meta=1（走 WebUI 的鉴权桥）拿"公开图片 URL"，
+  // 再交给 <img> 加载。这样 iframe 里的 <img> 不需要带 Authorization，
+  // 也避开了 CSP 对 blob: 的限制；服务端仍会把同一份字节落库给下载用。
+  const loadOnline = async ()=>{
     if(!bgCfg.enabled){ paintBg(''); setSkinIcon(false); return; }
     const el = $('#bgImg');
     if(!el) return;
     const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
-    el.onload = ()=>{ bgTry = 0; paintBg(el.src || el.getAttribute('src') || ''); setSkinIcon(true); };
-    el.onerror = ()=>{
+    const fail = ()=>{
       if(bgTry < 4){ bgTry++; loadOnline(); return; }
       bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
     };
-    const q = '/bg-random?t=' + Date.now() + '&n=' + bgTry + '&o=' + o + (r18On() ? '&r18=1' : '');
-    // 同一 URL 重新赋值不会触发请求；这里靠 t= 每次都不同
-    el.setAttribute('src', API + q);
+    el.onload = ()=>{ bgTry = 0; paintBg(el.src || ''); setSkinIcon(true); };
+    el.onerror = fail;
+    try{
+      const r = await fetch(API + '/bg-random?meta=1&t=' + Date.now() + '&n=' + bgTry
+                            + '&o=' + o + (r18On() ? '&r18=1' : ''), {cache:'no-store'});
+      if(!r.ok) throw new Error('http '+r.status);
+      const j = await r.json();
+      if(!j || !j.url) throw new Error('no url');
+      curBgFile = j.file || '';
+      if(el.src !== j.url) el.setAttribute('src', j.url);
+      else paintBg(j.url);
+    }catch(e){ fail(); }
   };
   const rotate = (fn, sec)=>{
     if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
@@ -7539,16 +7536,17 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     try{
       const src = curBgUrl || '';
       const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
-      // 在线背景：把当前 img 的 t= 传给服务端，精确取"这一张"（同一图源 URL 会返回不同图）
+      // 在线背景：用 meta 返回的库文件名精确取"这一张"；没有就回退 t=/最新一张
       let tok = '';
       try{
         const uu = new URL(src, location.href);
         if(uu.pathname.indexOf('/bg-random') >= 0) tok = uu.searchParams.get('t') || '';
       }catch(e){}
-      // 自定义(data:) 或 blob: 直接取这份
       const target = (src.startsWith('data:') || src.startsWith('blob:'))
         ? src : (API + '/bg-file?o=' + o + (r18On() ? '&r18=1' : '')
-                 + (tok ? '&t=' + encodeURIComponent(tok) : '') + '&_=' + Date.now());
+                 + (curBgFile ? '&f=' + encodeURIComponent(curBgFile) : '')
+                 + (!curBgFile && tok ? '&t=' + encodeURIComponent(tok) : '')
+                 + '&_=' + Date.now());
       // 先弹"另存为"（必须在用户手势内），再取字节写入；不支持则退回浏览器下载
       let handle = null;
       if(window.showSaveFilePicker){
