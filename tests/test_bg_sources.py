@@ -245,7 +245,7 @@ def main():
     # ── P：页面与图标静态契约 ────────────────────────────────
     html = main_mod._DASHBOARD_HTML
     check("P1 看板不再引用旧图床", "astrdark" not in html)
-    check("P1 看板改用 /bg-random", "'/bg-random?t='" in html or "/bg-random?t=" in html)
+    check("P1 看板改用 /bg-random", "/bg-random?meta=1" in html or "/bg-random?t=" in html)
     check("P1 看板有 SVG 图标雪碧图", 'id="i-spark"' in html and 'id="i-image"' in html)
     emo = [c for c in "👕🖼🚫📷🤖⚡⚠✓⧉📌" if c in html]
     check("P1 看板无 emoji 图标", not emo, emo)
@@ -406,6 +406,27 @@ def main():
         r = await p.api_bg_file(FakeReq(f="../etc/passwd"))
         return resp_status(r)
     check("B12 非法文件名被拒绝", asyncio.run(b12f()) == 400)
+
+    # ── B13 meta 模式：返回公开 key 图片 URL，<img> 无需鉴权也能加载 ──
+    async def b13():
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="ts_b13_"))
+        p = make_plugin(); p._data_dir = d; p.bg_keep = 20
+        async def fake_pick(**kw): return "https://x.example/acg"
+        p._bg_pick = fake_pick
+        async def fake_dl(url): return b"METAIMG", "image/png"
+        p._download_bg = fake_dl
+        j = await p.api_bg_random(FakeReq(meta="1", t="tok13"))
+        url = j.get("url", "")
+        key = url.split("k=")[-1] if "k=" in url else ""
+        r = await p.api_bg_img(FakeReq(k=key))
+        r0 = await p.api_bg_img(FakeReq(k="bad"))
+        return j, getattr(r, "body", b""), resp_status(r0)
+    j13, body13, bad13 = asyncio.run(b13())
+    check("B13 meta 返回公开 URL", j13.get("url", "").startswith("/api/plugin/") and "k=" in j13.get("url", ""), j13)
+    check("B13 meta 带库文件名", bool(j13.get("file")), j13)
+    check("B13 公开端点按 key 返回同一份字节", body13 == b"METAIMG", body13)
+    check("B13 错误 key 返回 404", bad13 == 404, bad13)
 
     ok = all(RESULTS)
     print(f"\nTOTAL {sum(RESULTS)}/{len(RESULTS)} passed")
