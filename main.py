@@ -7875,14 +7875,18 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
   };
   // 在线图：先 fetch /bg-random?meta=1（走 WebUI 的鉴权桥）拿"公开图片 URL"，
-  // 再交给 CSS background 绘制（1.4.x 同款）。这样 iframe 里的图片请求不需要
-  // Authorization，也避开部分 WebView 对 blob:/跨域 CSS 图的限制。
+  // 再交给 CSS background 绘制（1.4.x 同款）。图片 URL 先用 Image 探活：
+  // /bg-img 在某些反向代理下 404 时，退回 meta 带的图源直链，最后再退回内置直链。
+  const BG_FALLBACK = 'https://t.alcy.cc/pc';
   const loadOnline = async ()=>{
     if(!bgCfg.enabled){ paintBg(''); setSkinIcon(false); return; }
     const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
     const fail = ()=>{
-      if(bgTry < 4){ bgTry++; loadOnline(); return; }
-      bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
+      if(bgTry < 3){ bgTry++; loadOnline(); return; }
+      bgTry = 0;
+      // 最后兜底：直接用外网直链（1.4.x 的方式），不再依赖 /bg-img
+      paintBg(BG_FALLBACK + '?t=' + Date.now());
+      setSkinIcon(true);
     };
     try{
       const r = await fetch(API + '/bg-random?meta=1&t=' + Date.now() + '&n=' + bgTry
@@ -7891,9 +7895,15 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
       const j = await r.json();
       if(!j || !j.url) throw new Error('no url');
       curBgFile = j.file || '';
-      bgTry = 0;
-      paintBg(j.url);
-      setSkinIcon(true);
+      const url = j.url, src = j.source || '';
+      let done = false;
+      const use = (u)=>{ if(done) return; done = true; bgTry = 0; paintBg(u); setSkinIcon(true); };
+      const probe = new Image();
+      probe.onload = ()=>use(url);
+      probe.onerror = ()=>{ if(src && src !== url) use(src); else fail(); };
+      probe.src = url;
+      // 探活兜底：图源/CDN 慢时不让背景一直空着
+      setTimeout(()=>{ if(!done){ done = true; paintBg(src || (BG_FALLBACK + '?t=' + Date.now())); setSkinIcon(true); } }, 8000);
     }catch(e){ fail(); }
   };
   const rotate = (fn, sec)=>{
