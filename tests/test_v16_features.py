@@ -604,12 +604,11 @@ def main():
     check("23 渲染快照与落盘一致", out23.get("url") == "https://img.example/a.png"
           and out23.get("file") == str(fp23), out23)
 
-    # ── 24. 侧边栏背景必须用 <img> 层（CSP 可能禁 blob:）──
+    # ── 24. 侧边栏背景与悬浮挂件逐行同款：new Image + 302 直连 + CSS 变量 ──
     html24 = m._DASHBOARD_HTML
-    check("24 背景仍用 CSS 变量绘制", "--userbg" in html24 and "paintBg(u)" in html24)
-    check("24 背景有探活与直链兜底", "probe.onerror" in html24 and "BG_FALLBACK" in html24)
-    check("24 背景通过 meta 拿公开地址", "/bg-random?meta=1" in html24 and "j.url" in html24)
-    check("24 下载目标取当前图", "curBgUrl.startsWith('data:')" in html24 or "src.startsWith('data:')" in html24)
+    check("24 与挂件同款 new Image", "const img = new Image()" in html24 and "paintBg(img.src)" in html24)
+    check("24 走 302 直连图源", "&redirect=1" in html24)
+    check("24 不再依赖 meta/bg-img", "/bg-random?meta=1" not in html24)
 
     # ── 26. 首页组件：最近请求 / 今日按小时 两张图 ──
     p26 = make_plugin()
