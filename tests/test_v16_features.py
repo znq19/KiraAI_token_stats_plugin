@@ -606,7 +606,8 @@ def main():
 
     # ── 24. 侧边栏背景必须用 <img> 层（CSP 可能禁 blob:）──
     html24 = m._DASHBOARD_HTML
-    check("24 背景仍用 CSS 变量绘制", "--userbg" in html24 and "paintBg(j.url)" in html24)
+    check("24 背景仍用 CSS 变量绘制", "--userbg" in html24 and "paintBg(u)" in html24)
+    check("24 背景有探活与直链兜底", "probe.onerror" in html24 and "BG_FALLBACK" in html24)
     check("24 背景通过 meta 拿公开地址", "/bg-random?meta=1" in html24 and "j.url" in html24)
     check("24 下载目标取当前图", "curBgUrl.startsWith('data:')" in html24 or "src.startsWith('data:')" in html24)
 
