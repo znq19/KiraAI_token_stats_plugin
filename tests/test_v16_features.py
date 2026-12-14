@@ -589,7 +589,7 @@ def main():
         p23 = make_plugin()
         p23._data_dir = Path(tempfile.mkdtemp(prefix="ts_r23_"))
         async def fake_dl(url):
-            return b"\x89PNGrender", "image/png"
+            return b"\x89PNG\r\n\x1a\n" + b"\x00" * 20 + b"IEND", "image/png"
         p23._download_bg = fake_dl
         async def fake_pick(sid=None):
             return "https://img.example/a.png"
@@ -609,6 +609,17 @@ def main():
     check("24 与挂件同款 new Image", "const img = new Image()" in html24 and "paintBg(img.src)" in html24)
     check("24 走 302 直连图源", "&redirect=1" in html24)
     check("24 不再依赖 meta/bg-img", "/bg-random?meta=1" not in html24)
+
+    # ── 24.1 背景图下载完整性：CDN 只回传前 16KB 时不能当完整图内联 ──
+    _wpayload = b"VP8 " + b"\x00" * 20
+    _wfull = b"RIFF" + (len(_wpayload) + 4).to_bytes(4, "little") + b"WEBP" + _wpayload
+    _wcut = _wfull[:20]
+    check("24.1 完整 WebP 通过", m.TokenStatsPlugin._image_complete(_wfull, "image/webp"))
+    check("24.1 截断 WebP 被拒", not m.TokenStatsPlugin._image_complete(_wcut, "image/webp"))
+    _jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 20 + b"\xff\xd9"
+    _jcut = _jpeg[:12]
+    check("24.1 完整 JPEG 通过", m.TokenStatsPlugin._image_complete(_jpeg, "image/jpeg"))
+    check("24.1 截断 JPEG 被拒", not m.TokenStatsPlugin._image_complete(_jcut, "image/jpeg"))
 
     # ── 26. 首页组件：最近请求 / 今日按小时 两张图 ──
     p26 = make_plugin()

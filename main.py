@@ -3324,41 +3324,61 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         # 渲染用的背景：优先用"刚缓存下来的这份字节"内联成 data URI，
         # 保证渲染出的图 == 落盘给 bot 的图（图源是随机接口，交给浏览器/渲染器
         # 再去请求一次会拿到不同的图，就是"货不对版"）。
+        # 图源里有会 302 到 404 的（如 loliapi 当前状态），必须先验证下载成功；
+        # 失败就换下一个图源重试，不能拿一个坏 URL 让 Playwright 等 8 秒后剥掉背景。
         render_bg = bg_url
-        # 落一份本地缓存：工具结果里能告诉 bot「背景图在哪」，也便于复用/排查
+        bg_file = ""
         if bg_url and str(bg_url).startswith("http"):
-            # 同一张图 10 分钟内不重复下载：连续出图/预警图共用一份缓存，省带宽也省等待
-            fp = getattr(self, "_bg_last_file", None)
-            fresh = False
-            try:
-                fresh = bool(
-                    fp and self._bg_file_for == bg_url and Path(fp).exists()
-                    and time.time() - Path(fp).stat().st_mtime < 600
-                )
-            except Exception:  # noqa: BLE001
+            # 候选顺序：当前池子里的 URL → 各直出图源（横屏）。当前图源池里可能混着
+            # 302 到 404 的坏源（loliapi 就出现过），不能只随机重试同一个池子。
+            candidates = [bg_url]
+            for _entry in BG_IMAGE_SOURCES:
+                try:
+                    _u = _bg_src_url(_entry, "land")
+                except Exception:  # noqa: BLE001
+                    _u = ""
+                if _u and _u not in candidates:
+                    candidates.append(_u)
+            tried = set()
+            for cand in candidates[:5]:
+                if not cand or cand in tried:
+                    continue
+                tried.add(cand)
+                bg_url = cand
+                # 同一张图 10 分钟内不重复下载：连续出图/预警图共用一份缓存，省带宽也省等待
+                fp = getattr(self, "_bg_last_file", None)
                 fresh = False
-            if not fresh:
                 try:
-                    await asyncio.wait_for(self._cache_bg_bytes(bg_url), timeout=6)
+                    fresh = bool(
+                        fp and self._bg_file_for == bg_url and Path(fp).exists()
+                        and time.time() - Path(fp).stat().st_mtime < 600
+                    )
                 except Exception:  # noqa: BLE001
-                    pass
-            # 缓存确实属于这张图 ⇒ 内联同一份字节，渲染结果与落盘文件逐字节一致
-            fp2 = getattr(self, "_bg_last_file", None)
-            if fp2 and self._bg_file_for == bg_url and Path(fp2).exists():
-                try:
-                    mime = {"jpg": "image/jpeg", "png": "image/png",
-                            "webp": "image/webp", "gif": "image/gif"}.get(
-                                Path(fp2).suffix.lstrip(".").lower(), "image/jpeg")
-                    render_bg = ("data:" + mime + ";base64,"
-                                 + base64.b64encode(Path(fp2).read_bytes()).decode())
-                except Exception:  # noqa: BLE001
-                    render_bg = bg_url
+                    fresh = False
+                if not fresh:
+                    try:
+                        await asyncio.wait_for(self._cache_bg_bytes(bg_url), timeout=12)
+                    except Exception:  # noqa: BLE001
+                        pass
+                # 缓存确实属于这张图 ⇒ 内联同一份字节，渲染结果与落盘文件逐字节一致
+                fp2 = getattr(self, "_bg_last_file", None)
+                if fp2 and self._bg_file_for == bg_url and Path(fp2).exists():
+                    try:
+                        _raw = Path(fp2).read_bytes()
+                        mime, _ext = self._image_mime_ext(_raw, "")
+                        render_bg = ("data:" + mime + ";base64,"
+                                     + base64.b64encode(_raw).decode())
+                        bg_file = str(fp2)
+                        break
+                    except Exception:  # noqa: BLE001
+                        render_bg = bg_url
+                if self.debug_log:
+                    logger.info(f"[token_stats] 背景下载失败，换源重试: {str(bg_url)[:90]}")
+            self._bg_last = bg_url
         # 本次渲染实际用的背景（供调用方写工具结果，避免并发轮换时读到别的图）
         if bg_out is not None:
             if bg_url and str(bg_url).startswith("http"):
-                _fp = getattr(self, "_bg_last_file", None)
-                _ok = bool(_fp and self._bg_file_for == bg_url and Path(_fp).exists())
-                bg_out.update({"url": bg_url, "file": str(_fp) if _ok else "", "custom": False})
+                bg_out.update({"url": bg_url, "file": bg_file, "custom": False})
             elif str(bg_url or "").startswith("data:image/"):
                 bg_out.update({"url": "", "file": "", "custom": True})
             else:
@@ -3652,7 +3672,9 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         而浏览器/Playwright 未必走同一个代理 —— 表现为"组件能显示、侧边栏/渲染图没背景"。
         """
         proxy = _bg_proxy_url()
-        return [proxy, None] if proxy else [None]
+        # 直连优先：多数图源本来就能直连，环境里的 HTTPS_PROXY 往往是给别的服务用的。
+        # 直连失败再走代理，避免一次坏代理把整条背景链路拖死。
+        return [None, proxy] if proxy else [None]
 
     async def _download_bg(self, url: str):
         """取背景图字节 → (bytes, content_type)；失败返回 (b"", "")。上限 8MB。
@@ -3677,9 +3699,26 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                                          "image/webp", "image/gif", "image/avif"):
                             last_err = f"bad ctype {ctype}"
                             continue
-                        data = await resp.content.read(8 * 1024 * 1024 + 1)
+                        clen = 0
+                        try:
+                            clen = int(resp.headers.get("Content-Length") or 0)
+                        except Exception:  # noqa: BLE001
+                            clen = 0
+                        if clen > 8 * 1024 * 1024:
+                            last_err = f"too large {clen}"
+                            continue
+                        # 必须用 resp.read() 一次读完：aiohttp 的
+                        # resp.content.read(n) 在部分版本/连接下会提前返回半张图
+                        # （Content-Length 明明更大），内联后浏览器解不出来就是空白背景。
+                        data = await resp.read()
                 if not data or len(data) > 8 * 1024 * 1024:
                     last_err = "empty/oversize"
+                    continue
+                if clen and not resp.headers.get("Content-Encoding") and len(data) != clen:
+                    last_err = f"truncated {len(data)}/{clen}"
+                    continue
+                if not self._image_complete(data, ctype):
+                    last_err = f"incomplete {len(data)} bytes"
                     continue
                 return data, ctype
             except Exception as e:  # noqa: BLE001
@@ -3787,6 +3826,73 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
     def _bg_latest_entry(self) -> dict | None:
         return self._bg_index[-1] if self._bg_index else None
 
+    @staticmethod
+    def _image_complete(data: bytes, ctype: str = "") -> bool:
+        """粗验图片是否完整（不依赖 Pillow）。图源/CDN 有时只回传前 16KB 就断流，
+        Content-Type 仍是 image/webp，PIL/浏览器却解不出来——直接内联就会是空白背景。
+        这里按容器结构检查末尾/长度，宁可换源也不拿半张图去渲染。"""
+        b = data or b""
+        if len(b) < 16:
+            return False
+        mime, _ext = TokenStatsPlugin._image_mime_ext(b, ctype)
+        try:
+            if mime == "image/jpeg":
+                # EOI 可能前面还有 EXIF/缩略图，允许出现在末尾 64 字节内
+                return bytes([0xFF, 0xD9]) in b[-64:]
+            if mime == "image/png":
+                return b"IEND" in b[-32:]
+            if mime == "image/gif":
+                return b.endswith(b";")
+            if mime == "image/webp":
+                if b[:4] != b"RIFF" or b[8:12] != b"WEBP":
+                    return False
+                riff_size = int.from_bytes(b[4:8], "little") + 8
+                return riff_size <= len(b) and riff_size >= len(b) - 16
+            if mime == "image/avif":
+                # 顶层 box：size(4)+type(4)，只检查最后一个 box 不越界
+                off = 0
+                last_end = 0
+                while off + 8 <= len(b):
+                    sz = int.from_bytes(b[off:off+4], "big")
+                    if sz == 1:
+                        if off + 16 > len(b):
+                            return False
+                        sz = int.from_bytes(b[off+8:off+16], "big")
+                    if sz == 0:
+                        last_end = len(b)
+                        break
+                    if sz < 8 or off + sz > len(b):
+                        return False
+                    off += sz
+                    last_end = off
+                return last_end >= len(b) - 8
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
+    @staticmethod
+    def _image_mime_ext(data: bytes, ctype: str = "") -> tuple[str, str]:
+        """按文件头识别真实图片格式，避免图源把 AVIF 标成 jpeg（或反之）导致
+        渲染图内联 data URI 的 MIME 错、Chromium 解不出来就只剩纯色背景。"""
+        b = data or b""
+        if b.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", ".jpg"
+        if b.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", ".png"
+        if b[:6] in (b"GIF87a", b"GIF89a"):
+            return "image/gif", ".gif"
+        if len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+            return "image/webp", ".webp"
+        if len(b) >= 12 and b[4:8] == b"ftyp" and b[8:12] in (b"avif", b"avis"):
+            return "image/avif", ".avif"
+        ct = (ctype or "").split(";")[0].strip().lower()
+        return {
+            "image/jpeg": ("image/jpeg", ".jpg"), "image/jpg": ("image/jpeg", ".jpg"),
+            "image/png": ("image/png", ".png"), "image/x-png": ("image/png", ".png"),
+            "image/webp": ("image/webp", ".webp"), "image/gif": ("image/gif", ".gif"),
+            "image/avif": ("image/avif", ".avif"),
+        }.get(ct, ("image/jpeg", ".jpg"))
+
     def _save_bg_data(self, data: bytes, ctype: str, url: str = "") -> Path | None:
         """背景字节入库：data/bg/<时间戳>_<随机>.<ext>，只保留最近 bg_keep 张。
 
@@ -3795,8 +3901,7 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         """
         if not data:
             return None
-        ext = {"image/jpeg": ".jpg", "image/png": ".png",
-               "image/webp": ".webp", "image/gif": ".gif"}.get(ctype, ".jpg")
+        _mime, ext = self._image_mime_ext(data, ctype)
         try:
             d = self._bg_lib_dir()
             now = time.time()
