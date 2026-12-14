@@ -124,7 +124,8 @@ class BrowserManager:
             self._ready.set()
 
 
-async def render_html(html: str, output_path: str, browser: BrowserManager, wait_js: str = None) -> str:
+async def render_html(html: str, output_path: str, browser: BrowserManager, wait_js: str = None,
+                      user_agent: str = None) -> str:
     """渲染 HTML → PNG 整页截图，返回输出路径。失败抛异常（由调用方降级文本）。
     wait_js：可选 JS 表达式，非空时等待其返回真值（如背景图加载完成），超时 8s 忽略。
     截图策略：先按内容实际高度动态设置视口再截图（flex/min-height 布局下 full_page
@@ -143,7 +144,8 @@ async def render_html(html: str, output_path: str, browser: BrowserManager, wait
         async with async_playwright() as p:
             b = await p.chromium.launch(**launch_kwargs)
             try:
-                page = await b.new_page(viewport={"width": SCREENSHOT_WIDTH, "height": 800})
+                page = await b.new_page(viewport={"width": SCREENSHOT_WIDTH, "height": 800},
+                                        **({"user_agent": user_agent} if user_agent else {}))
                 await page.set_content(html, wait_until="domcontentloaded", timeout=10000)
                 if wait_js:
                     try:

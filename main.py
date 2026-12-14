@@ -3397,7 +3397,7 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         for attempt in (1, 2):
             png = out_dir / f"summary_{int(time.time() * 1000)}_{os.urandom(3).hex()}.png"
             try:
-                await render_html(html_doc, str(png), self._browser, wait_js=wait_js)
+                await render_html(html_doc, str(png), self._browser, wait_js=wait_js, user_agent=BG_UA)
                 if png.exists() and png.stat().st_size > 0:
                     self._prune_render_output(out_dir)
                     return png
@@ -3885,8 +3885,11 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         return await self._bg_pick(r18=self._r18_allowed_for(sid), orientation="land")
 
     @staticmethod
-    def _mini_combo_svg(points, width=190, height=78, xlabels=None, stacks=None) -> str:
-        """首页卡片用迷你组合图：柱=总量（可堆叠输入/缓存/输出），折线=命中率。"""
+    def _mini_combo_svg(points, width=190, height=78, xlabels=None, stacks=None, zoom=False) -> str:
+        """首页卡片用迷你组合图：柱=总量（可堆叠输入/缓存/输出），折线=命中率。
+
+        zoom=True 时按 [min*0.75, max] 自适应纵轴，避免各轮总量接近时柱子看着一样高。
+        """
         pts = [(max(0.0, float(v or 0)), h) for v, h in (points or [])]
         n = len(pts)
         if not n:
@@ -3894,6 +3897,10 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
         if all(v == 0 for v, _ in pts) and all(h is None for _, h in pts):
             return ""
         maxv = max([v for v, _ in pts] + [1.0])
+        _vals = [v for v, _ in pts if v > 0]
+        vmin = min(_vals) if _vals else 0.0
+        vbase = (vmin * 0.90) if (zoom and vmin > 0 and maxv / vmin < 2.0) else 0.0
+        vspan = max(maxv - vbase, 1e-9)
         L = R = 2.0
         T = 6.0
         B = 12.0 if xlabels else 4.0
@@ -3905,9 +3912,12 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
             x = L + i * gap + (gap - bw) / 2
             st = stacks[i] if stacks and i < len(stacks) else None
             if st:
+                total_v = max(v, 1e-9)
+                bh = max(0.0, (v - vbase) / vspan * ph)
                 acc = 0.0
                 for key, color in (("i", "#38bdf8"), ("c", "#22d3ee"), ("o", "#a78bfa")):
-                    sh = max(0.0, float(st.get(key, 0) or 0)) / maxv * ph
+                    raw = max(0.0, float(st.get(key, 0) or 0))
+                    sh = bh * raw / total_v
                     if sh <= 0:
                         continue
                     yy = T + ph - acc - sh
@@ -3918,7 +3928,7 @@ pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;}}
                     bars.append(f'<rect x="{x:.1f}" y="{T + ph - 1:.1f}" width="{bw:.1f}" height="1.0" '
                                 f'rx="0.5" fill="#38bdf8" opacity="0.15"></rect>')
             else:
-                bh = v / maxv * ph
+                bh = max(0.0, (v - vbase) / vspan * ph)
                 y = T + ph - bh
                 color = "#bae6fd" if i == n - 1 else "#38bdf8"
                 bars.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
@@ -6448,9 +6458,9 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
             hlabels = {0: "0", 6: "6", 12: "12", 18: "18", 23: "23"}
 
             def _chart_box(title, pts, xlabels, width=190, height=78, full=False,
-                           stacks=None, note="柱=总量 · 线=命中率"):
+                           stacks=None, note="柱=总量 · 线=命中率", zoom=False):
                 svg = self._mini_combo_svg(pts, width=width, height=height, xlabels=xlabels,
-                                           stacks=stacks)
+                                           stacks=stacks, zoom=zoom)
                 if not svg:
                     return ""
                 style = ('flex:1 1 100%;max-width:100%;margin-top:2px' if full
@@ -6478,8 +6488,8 @@ tr.cur td{{background:rgba(52,211,153,.07);}}
 
             # 顺序：近 7 天 → 最近 12 轮（上方两张小图），今日按小时（下方整行，展得开）
             charts_html = (_chart_box("近 7 天", dpts, dlabels)
-                           + _chart_box("最近 12 轮", rpts, rlabels, stacks=rstacks,
-                                        note="柱=输入/缓存/输出 · 线=命中率")
+                           + _chart_box("最近 12 轮", rpts, rlabels, stacks=rstacks, zoom=True,
+                                        note="柱=输入/缓存/输出 · 纵轴自适应 · 线=命中率")
                            + _chart_box("今日按小时", hpts, hlabels, width=420, height=58, full=True))
             if not charts_html:
                 charts_html = ('<div style="font-size:11px;color:rgba(226,240,255,.45)">'
@@ -6608,6 +6618,7 @@ body{background:var(--bg);color:var(--fg);font-family:"Segoe UI",system-ui,"Micr
 body.bg-on #app{background:rgba(15,23,42,.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:16px;padding:20px;border:1px solid rgba(51,65,85,.5);box-shadow:0 8px 32px rgba(0,0,0,.35)}
 body::before{content:'';position:fixed;inset:0;background-image:var(--userbg,none);background-size:cover;background-position:center;opacity:0;transition:opacity .4s ease;pointer-events:none;z-index:0}
 body.hasbg::before{opacity:1;box-shadow:inset 0 0 0 9999px rgba(11,18,32,.45)}
+
 #app{position:relative;z-index:1}
 @media (prefers-reduced-motion: reduce){body::before{transition:none!important}}
 #skinBtn,#bgBtn,#r18Btn,#dlBtn{position:fixed;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:rgba(30,41,59,.7);color:var(--dim);cursor:pointer;z-index:999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);transition:color .15s,border-color .15s,background .15s}
@@ -7582,12 +7593,39 @@ $('#priceSync').onclick = async ()=>{
     + rows;
   $('#priceSyncClose').onclick = ()=>{ panel.style.display='none'; };
   $('#priceSyncApply').onclick = async ()=>{
-    const b = $('#priceSyncApply'); b.disabled = true; b.textContent = '应用中…';
+    const b = $('#priceSyncApply');
+    b.disabled = true; b.textContent = '应用中…';
+    let resp = null;
     try{
-      const r = await fetch(API+'/pricing-sync', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).then(x=>x.json());
-      if(r.ok){ toast('已应用 '+r.applied+' 条价格规则'); setTimeout(()=>location.reload(), 700); }
-      else { b.disabled=false; b.textContent='应用'; toast('应用失败：'+esc(r.msg||'未知')); }
-    }catch(e){ b.disabled=false; b.textContent='应用'; toast('应用失败：网络错误'); }
+      resp = await fetch(API+'/pricing-sync', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).then(x=>x.json());
+    }catch(e){ resp = null; }
+    if(resp && resp.ok === false){
+      b.disabled = false; b.textContent = '应用';
+      toast('应用失败：'+((resp && resp.msg) || '未知错误'));
+      return;
+    }
+    // 写配置会触发热重载，当前请求可能在重载时被掐断；不要卡死在 fetch 上。
+    // 无论响应如何，轮询 /pricing 等待新实例回来，再继续刷新页面数据。
+    b.textContent = '等待插件重载…';
+    await new Promise(r=>setTimeout(r, 1200));   // 先等热重载落地，避免读到旧实例
+    const started = Date.now();
+    while(Date.now() - started < 12000){
+      await new Promise(r=>setTimeout(r, 600));
+      try{
+        const d = await fetch(API+'/pricing', {cache:'no-store'}).then(x=>x.json());
+        if(d && Array.isArray(d.rules)){
+          const n = d.rules.length;
+          panel.style.display = 'none';
+          await loadPrice();
+          loadOv();
+          const msg = (resp && resp.ok) ? ('已应用 '+(resp.applied||0)+' 条价格规则（共 '+n+' 条）') : ('插件已重载，共 '+n+' 条价格规则');
+          toast(msg);
+          return;
+        }
+      }catch(e){ /* 重载中，继续等 */ }
+    }
+    b.disabled = false; b.textContent = '重试应用';
+    toast('应用已提交，但页面未在 12 秒内恢复；请刷新页面确认');
   };
 };
 $('#priceEditClose').onclick = ()=>{ $('#priceEditor').style.display='none'; };
@@ -7858,8 +7896,7 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
   // 经 body::before 叠层绘制（400ms 淡入过渡）
   const paintBg = url => {
     curBgUrl = url ? String(url) : '';
-    // 回到 1.4.x 的绘制方式：CSS 变量 + body::before。
-    // 现在的 URL 是"公开随机 key 图"（/bg-img?k=），不再需要登录态，也不经过 blob。
+    // 与 Token 悬浮挂件完全同款：CSS 变量 + body::before。
     document.body.style.setProperty('--userbg', url ? 'url("'+url+'")' : 'none');
     document.body.classList.toggle('hasbg', !!url);
   };
@@ -7874,37 +7911,20 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
     b.classList.toggle('on', r18On());
     b.title = r18On() ? 'R18 图源：开（点击关闭）' : 'R18 图源：关（点击开启）';
   };
-  // 在线图：先 fetch /bg-random?meta=1（走 WebUI 的鉴权桥）拿"公开图片 URL"，
-  // 再交给 CSS background 绘制（1.4.x 同款）。图片 URL 先用 Image 探活：
-  // /bg-img 在某些反向代理下 404 时，退回 meta 带的图源直链，最后再退回内置直链。
-  const BG_FALLBACK = 'https://t.alcy.cc/pc';
-  const loadOnline = async ()=>{
+  // 在线图：与 Token 悬浮挂件**逐行同款**——new Image() 加载 /bg-random?...&redirect=1，
+  // 服务端 302 到图源直链，图片加载完成后把 img.src（外部 URL）写进 CSS --userbg。
+  // 不经过 fetch/meta、/bg-img、鉴权或代理转发，所以和挂件一样可靠。
+  const loadOnline = ()=>{
     if(!bgCfg.enabled){ paintBg(''); setSkinIcon(false); return; }
-    const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
-    const fail = ()=>{
-      if(bgTry < 3){ bgTry++; loadOnline(); return; }
-      bgTry = 0;
-      // 最后兜底：直接用外网直链（1.4.x 的方式），不再依赖 /bg-img
-      paintBg(BG_FALLBACK + '?t=' + Date.now());
-      setSkinIcon(true);
+    const img = new Image();
+    img.onload = ()=>{ bgTry = 0; paintBg(img.src); setSkinIcon(true); };
+    img.onerror = ()=>{
+      if(bgTry < 4){ bgTry++; loadOnline(); return; }
+      bgTry = 0; paintBg(''); document.body.classList.remove('bg-on'); setSkinIcon(false);
     };
-    try{
-      const r = await fetch(API + '/bg-random?meta=1&t=' + Date.now() + '&n=' + bgTry
-                            + '&o=' + o + (r18On() ? '&r18=1' : ''), {cache:'no-store'});
-      if(!r.ok) throw new Error('http '+r.status);
-      const j = await r.json();
-      if(!j || !j.url) throw new Error('no url');
-      curBgFile = j.file || '';
-      const url = j.url, src = j.source || '';
-      let done = false;
-      const use = (u)=>{ if(done) return; done = true; bgTry = 0; paintBg(u); setSkinIcon(true); };
-      const probe = new Image();
-      probe.onload = ()=>use(url);
-      probe.onerror = ()=>{ if(src && src !== url) use(src); else fail(); };
-      probe.src = url;
-      // 探活兜底：图源/CDN 慢时不让背景一直空着
-      setTimeout(()=>{ if(!done){ done = true; paintBg(src || (BG_FALLBACK + '?t=' + Date.now())); setSkinIcon(true); } }, 8000);
-    }catch(e){ fail(); }
+    const o = (window.innerWidth / Math.max(1, window.innerHeight) >= 1.05) ? 'land' : 'portrait';
+    img.src = API + '/bg-random?t=' + Date.now() + '&n=' + bgTry + '&o=' + o
+              + (r18On() ? '&r18=1' : '') + '&redirect=1';
   };
   const rotate = (fn, sec)=>{
     if(bgTimer){ clearInterval(bgTimer); bgTimer = null; }
@@ -8034,8 +8054,8 @@ setInterval(()=>{ if(!document.hidden) loadOv(); }, 4000);
       }catch(e){}
       const target = (src.startsWith('data:') || src.startsWith('blob:'))
         ? src : (API + '/bg-file?o=' + o + (r18On() ? '&r18=1' : '')
+                 + (src.startsWith('http') ? '&u=' + encodeURIComponent(src) : '')
                  + (curBgFile ? '&f=' + encodeURIComponent(curBgFile) : '')
-                 + (!curBgFile && tok ? '&t=' + encodeURIComponent(tok) : '')
                  + '&_=' + Date.now());
       // 先弹"另存为"（必须在用户手势内），再取字节写入；不支持则退回浏览器下载
       let handle = null;
