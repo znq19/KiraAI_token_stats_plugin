@@ -1,7 +1,7 @@
 {
   "plugin_id": "KiraAI_token_stats_plugin",
   "display_name": "Token 用量统计",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "author": "爱奈丽+znq19",
   "description": "See at a glance how many tokens and how much credit every chat burns. Price rules sync automatically from models.dev — the same catalog Magpie uses. It warns you before your balance runs out, and you can check everything from the dashboard, floating widget or by asking the bot.",
   "repo": "https://github.com/znq19/KiraAI_token_stats_plugin",
