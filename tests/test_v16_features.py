@@ -549,15 +549,14 @@ def main():
     check("20 无规则直接返回且不扫日志", units20 == {} and matched20 is False, (units20, matched20))
 
     # ── 21. 周末峰段标记要能从 /pricing 回到前端（否则一保存就丢）──
-    old_prof = [dict(x) for x in m._PEAK_PROFILES]
-    try:
-        m._PEAK_PROFILES[:] = [{"name": "含周末", "windows": [("09:00", "12:00")], "weekend_peak": True}]
-        got = asyncio.run(make_plugin().api_pricing())
-        prof = got["peak_profiles"][0]
-        check("21 /pricing 返回 weekend_peak", prof.get("weekend_peak") is True, prof)
-        json.dumps(got)  # 必须可序列化
-    finally:
-        m._PEAK_PROFILES[:] = old_prof
+    p21 = make_plugin(extra={"section_pricing": {"peak_profiles": [
+        {"name": "含周末", "windows": [{"days": [0, 6], "start": "09:00", "end": "12:00"}],
+         "weekend_peak": True}]}})
+    got = asyncio.run(p21.api_pricing())
+    prof = got["peak_profiles"][0]
+    check("21 /pricing 返回 weekend_peak", prof.get("weekend_peak") is True, prof)
+    check("21 窗口保留 days", prof["windows"][0].get("days") == [0, 6], prof)
+    json.dumps(got)  # 必须可序列化
 
     # ── 22. 峰谷方案保存：weekend_peak 要落库；被引用的方案不能删 ──
     class _Req:
@@ -607,7 +606,7 @@ def main():
 
     # ── 24. 侧边栏背景必须用 <img> 层（CSP 可能禁 blob:）──
     html24 = m._DASHBOARD_HTML
-    check("24 页面有背景 img 层", '<img id="bgImg"' in html24)
+    check("24 背景仍用 CSS 变量绘制", "--userbg" in html24 and "paintBg(j.url)" in html24)
     check("24 背景通过 meta 拿公开地址", "/bg-random?meta=1" in html24 and "j.url" in html24)
     check("24 下载目标取当前图", "curBgUrl.startsWith('data:')" in html24 or "src.startsWith('data:')" in html24)
 
@@ -635,6 +634,215 @@ def main():
     check("26 首页组件保留按天图", "近 7 天" in html26, len(html26))
     check("26 组合图返回 SVG", "viewBox" in m.TokenStatsPlugin._mini_combo_svg(
         [(1, 0.5), (2, None), (3, 0.8)], xlabels={0: "a"}), "no svg")
+
+    # ── 27. 带厂牌前缀的模型名要能匹配（models.dev 同步规则常见）──
+    r27 = [{"name": "ds", "model_match": "deepseek-ai/DeepSeek-V4.1-Flash",
+            "miss_off": 1.0, "out_off": 2.0}]
+    for name27 in ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash", "opencode/deepseek-v4.1-flash"):
+        got27 = m._match_rule(r27, "", name27, "")
+        check(f"27 前缀模型匹配 {name27}", got27 is not None, name27)
+
+    # ── 28. 同模型多 provider：按历史 URL 路径选（opencode-go 而不是 opencode）──
+    providers28 = {
+        "opencode": {"id": "opencode", "name": "OpenCode",
+                     "api": "https://opencode.ai/inference/openai/v1",
+                     "models": {"deepseek-v4.1-flash": {"cost": {"input": 0.12, "output": 0.48}}}},
+        "opencode-go": {"id": "opencode-go", "name": "OpenCode Go",
+                        "api": "https://opencode.ai/inference/go/openai/v1",
+                        "models": {"deepseek-v4.1-flash": {"cost": {"input": 0.15, "output": 0.6}}}},
+    }
+    cat28 = m._catalog_from_providers(providers28, [], prefer_hosts={"opencode.ai"},
+                                      prefer_urls={"https://opencode.ai/zen/go/v1"})
+    got28 = cat28.get("deepseek-v4.1-flash") or {}
+    check("28 按 URL 路径选中 opencode-go", got28.get("provider") == "opencode-go", got28)
+
+    # ── 29. 首页组件余额要列出全部渠道并带名字 ──
+    p29 = make_plugin()
+    p29.balance_sources = [{"name": "京东云", "enabled": True, "unit": "元"},
+                           {"name": "OpenAI", "enabled": True, "unit": "美元"}]
+    p29._resolve_balance_state = lambda src: {"ok": True, "balance": 12.5 if src["name"] == "京东云" else 3.25}
+    p29._src_unit = lambda src: src.get("unit", "")
+    html29 = p29.widget_home()
+    check("29 余额显示两个渠道名", "京东云" in html29 and "OpenAI" in html29, len(html29))
+    check("29 两个余额都在", "12.50" in html29 and "3.25" in html29, len(html29))
+
+    # ── 30. 价格规则编辑按钮改为事件委托（避免 inline onclick 被 CSP 拦）──
+    html30 = m._DASHBOARD_HTML
+    check("30 编辑按钮带 data-pe", 'data-pe=' in html30)
+    check("30 有委托监听", "addEventListener('click'" in html30 and "[data-pe],[data-pc],[data-pt]" in html30)
+    check("30 打开失败有 toast", "编辑失败：" in html30)
+
+    # ── 31. 多窗口多倍率：窗口命中与聚合/扫描两条路径一致 ──
+    prof31 = {"name": "多费率", "windows": [
+        {"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "12:00", "rate": 2.0},
+        {"days": [1, 2, 3, 4, 5], "start": "14:00", "end": "18:00", "rate": 3.0},
+        {"days": [0, 6], "start": "20:00", "end": "24:00", "rate": 1.5},
+    ]}
+    old31 = list(m._PEAK_PROFILES)
+    m._PEAK_PROFILES[:] = [prof31]
+    try:
+        r31 = {"name": "r", "model_match": "m", "peak_enabled": True, "use_window_rate": True,
+               "hit_off": 1, "miss_off": 2, "out_off": 3}
+        def cost31(dt):
+            a, _c = m._rule_cost_ex(r31, 1_000_000, 1_000_000, 0, dt)
+            return round(a, 4)
+        check("31 周一上午 ×2", cost31(_dt(2026, 12, 14, 10, 30)) == 10.0, cost31(_dt(2026, 12, 14, 10, 30)))
+        check("31 周一下午 ×3", cost31(_dt(2026, 12, 14, 15, 0)) == 15.0, cost31(_dt(2026, 12, 14, 15, 0)))
+        check("31 周一午休 谷价", cost31(_dt(2026, 12, 14, 13, 0)) == 5.0, cost31(_dt(2026, 12, 14, 13, 0)))
+        check("31 周六晚 ×1.5", cost31(_dt(2026, 12, 19, 21, 0)) == 7.5, cost31(_dt(2026, 12, 19, 21, 0)))
+    finally:
+        m._PEAK_PROFILES[:] = old31
+
+    # 聚合路径与扫日志路径必须逐分一致（多费率最容易分叉）
+    import tempfile as _tf31
+    d31 = Path(_tf31.mkdtemp(prefix="ts_31_"))
+    log31 = d31 / "usage-log.jsonl"
+    with log31.open("w", encoding="utf-8") as f:
+        for ts in ("2026-12-14 10:30:00", "2026-12-14 15:00:00",
+                   "2026-12-14 13:00:00", "2026-12-19 21:00:00"):
+            f.write(json.dumps({"t": ts, "m": "m", "ch": "c", "h": "h",
+                                "i": 1_000_000, "o": 1_000_000, "c": 0, "v": 2_000_000}) + "\n")
+    p31 = make_plugin(extra={"section_pricing": {"peak_profiles": [prof31]}})
+    p31._log_path = log31
+    p31.rules = [dict(r31)]
+    p31._load_history()
+    mem31, _ = p31._aggs_cost_units(p31._merge_range_aggs("2026-12-14", "2026-12-19"))
+    scan31, _ = p31._range_scan_cost_units("2026-12-14", "2026-12-19")
+    check("31 聚合与扫描逐分一致", mem31 == scan31 and bool(mem31), (mem31, scan31))
+    check("31 聚合总额 37.5", abs(sum(mem31.values()) - 37.5) < 1e-6, mem31)
+
+    # ── 32. 跨午夜窗口归属开始那天 ──
+    prof32 = {"name": "跨午夜", "windows": [
+        {"days": [5], "start": "20:00", "end": "02:00", "rate": 2.0}]}
+    m._PEAK_PROFILES[:] = [prof32]
+    try:
+        r32 = {"name": "r", "model_match": "m", "peak_enabled": True, "use_window_rate": True,
+               "hit_off": 1, "miss_off": 1, "out_off": 1}
+        check("32 周五 21:00 命中", m._rule_window_index(r32, _dt(2026, 12, 18, 21, 0)) == 1,
+              m._rule_window_index(r32, _dt(2026, 12, 18, 21, 0)))
+        check("32 周六 01:00 仍属周五窗口", m._rule_window_index(r32, _dt(2026, 12, 19, 1, 0)) == 1,
+              m._rule_window_index(r32, _dt(2026, 12, 19, 1, 0)))
+        check("32 周六 21:00 不命中", m._rule_window_index(r32, _dt(2026, 12, 19, 21, 0)) == 0,
+              m._rule_window_index(r32, _dt(2026, 12, 19, 21, 0)))
+    finally:
+        m._PEAK_PROFILES[:] = old31
+
+    # ── 33. 方案保存接受新结构并保留 days/rate ──
+    async def save31_case():
+        pm = FakePM({"section_pricing": {"rules": []}})
+        pp = make_plugin(pm=pm)
+        req = _Req({"profiles": [{"name": "自定义", "windows": [
+            {"days": [0, 6], "start": "20:00", "end": "02:00", "rate": 1.5}]}]})
+        r = await pp.api_pricing_profiles(req)
+        saved = (pm.saved or {}).get("section_pricing", {}).get("peak_profiles", [])
+        return r, saved
+    r33, saved33 = asyncio.run(save31_case())
+    check("33 保存新窗口结构", r33.get("ok") and saved33 and saved33[0]["windows"][0].get("rate") == 1.5, (r33, saved33))
+    check("33 days 保留", saved33 and saved33[0]["windows"][0].get("days") == [0, 6], saved33)
+
+    # ── 34. 规则试算接口：只返回真正由该规则命中的最近记录 ──
+    import tempfile as _tf34
+    d34 = Path(_tf34.mkdtemp(prefix="ts_34_"))
+    log34 = d34 / "usage-log.jsonl"
+    log34.write_text("\n".join([
+        json.dumps({"t": "2026-12-14 10:30:00", "m": "target-model", "ch": "c", "h": "h",
+                    "i": 1_000_000, "o": 0, "c": 0, "v": 1_000_000}),
+        json.dumps({"t": "2026-12-14 10:31:00", "m": "other-model", "ch": "c", "h": "h",
+                    "i": 500_000, "o": 0, "c": 0, "v": 500_000}),
+    ]) + "\n", encoding="utf-8")
+    p34 = make_plugin()
+    p34._log_path = log34
+    p34.rules = [{"name": "T", "model_match": "target-model", "miss_off": 2.0, "out_off": 3.0}]
+    p34._load_history()
+    class _Q34:
+        query_params = {"i": "0"}
+    res34 = asyncio.run(p34.api_pricing_test(_Q34()))
+    check("34 试算只命中目标记录", res34.get("ok") and res34.get("total") == 1, res34)
+    check("34 试算金额正确", res34.get("items") and res34["items"][0].get("amt") == 2.0, res34.get("items"))
+
+    # ── 35. 保存规则保留 use_window_rate（前后端字段一致）──
+    async def save35():
+        pm = FakePM({"section_pricing": {"rules": []}})
+        p35 = make_plugin(pm=pm)
+        r = await p35.api_pricing_config(_Req({"rules": [
+            {"name": "倍率规则", "model_match": "m", "use_window_rate": True,
+             "peak_enabled": True, "hit_off": 1, "miss_off": 2, "out_off": 3}]}))
+        saved = (pm.saved or {}).get("section_pricing", {}).get("rules", [])
+        return r, saved
+    r35, saved35 = asyncio.run(save35())
+    check("35 保存成功", r35.get("ok") and len(saved35) == 1, (r35, saved35))
+    check("35 use_window_rate 落库", saved35 and saved35[0].get("use_window_rate") is True, saved35)
+    check("35 谷价保留", saved35 and saved35[0].get("miss_off") == 2.0, saved35)
+
+    # ── 36. /pricing 返回 dict 窗口（前端可直接渲染）──
+    p36 = make_plugin(extra={"section_pricing": {"peak_profiles": [
+        {"name": "P", "windows": [{"days": [1, 5], "start": "09:00", "end": "12:00", "rate": 2.5}]}]}})
+    got36 = asyncio.run(p36.api_pricing())
+    w36 = got36["peak_profiles"][0]["windows"][0]
+    check("36 窗口是 dict 且带 rate", isinstance(w36, dict) and w36.get("rate") == 2.5, w36)
+    check("36 窗口 days 原样", w36.get("days") == [1, 5], w36)
+    json.dumps(got36)
+
+    # ── 37. 旧版方案配置（元组 + weekend_peak）自动迁移 ──
+    p37 = make_plugin(extra={"section_pricing": {"peak_profiles": [
+        {"name": "旧方案", "windows": [["09:00", "12:00"]], "weekend_peak": True}]}})
+    got37 = asyncio.run(p37.api_pricing())
+    w37 = got37["peak_profiles"][0]["windows"][0]
+    check("37 旧元组窗口迁移为 dict", isinstance(w37, dict) and w37.get("start") == "09:00", w37)
+    check("37 weekend_peak 迁移为全星期", w37.get("days") == [0, 1, 2, 3, 4, 5, 6], w37)
+
+    # ── 38. 三种币种分别统计、分别显示 ──
+    check("38 USD 币种识别", m._rule_currency({"currency": "USD"}) == "USD", m._rule_currency({"currency": "USD"}))
+    check("38 USD 默认单位 $", m._rule_unit({"currency": "USD"}) == "$", m._rule_unit({"currency": "USD"}))
+    check("38 积分默认单位", m._rule_unit({"currency": "积分"}) == "积分", m._rule_unit({"currency": "积分"}))
+    import tempfile as _tf38
+    d38 = Path(_tf38.mkdtemp(prefix="ts_38_"))
+    log38 = d38 / "usage-log.jsonl"
+    today38 = _dt.now().strftime("%Y-%m-%d")
+    rows38 = [
+        ("积分渠道", "p", {"currency": "积分", "miss_off": 2}),
+        ("美元渠道", "u", {"currency": "USD", "miss_off": 1}),
+        ("人民币渠道", "c", {"currency": "CNY", "unit": "¥", "miss_off": 3}),
+    ]
+    with log38.open("w", encoding="utf-8") as f:
+        for ch, model, _ in rows38:
+            f.write(json.dumps({"t": today38 + " 10:00:00", "m": model, "ch": ch, "h": "h",
+                                "i": 1_000_000, "o": 0, "c": 0, "v": 1_000_000}) + "\n")
+    p38 = make_plugin()
+    p38._log_path = log38
+    p38.rules = [{"name": ch, "channel_match": ch, **rule} for ch, model, rule in rows38]
+    p38._load_history()
+    units38 = p38._range_cost_units(today38, today38)[0]
+    keys38 = sorted(units38.keys())
+    check("38 三个币种三个桶", keys38 == ["CNY|¥", "USD|$", "积分|积分"], keys38)
+    txt38 = p38._fmt_cost_units(units38)
+    check("38 文本同时显示三种", "¥" in txt38 and "$" in txt38 and "积分" in txt38, txt38)
+    check("38 金额分别正确", abs(units38.get("积分|积分", 0) - 2) < 1e-9
+          and abs(units38.get("USD|$", 0) - 1) < 1e-9
+          and abs(units38.get("CNY|¥", 0) - 3) < 1e-9, units38)
+    check("38 余额源美元单位", p38._src_unit({"currency": "USD"}) == "$", p38._src_unit({"currency": "USD"}))
+    cny38, pts38, usd38, _m38 = p38._aggs_cost_ex(p38._merge_range_aggs(today38, today38))
+    check("38 三币种分别汇总", (round(cny38, 4), round(pts38, 4), round(usd38, 4)) == (3.0, 2.0, 1.0),
+          (cny38, pts38, usd38))
+    from datetime import datetime as _dt38
+    since38 = p38._channel_cost_since_ex("h", "", _dt38(2000, 1, 1), "")
+    check("38 时间段渠道费用也含美元", round(since38[2], 4) == 1.0, since38)
+    bm38 = {x["name"]: x for x in p38._bucket_fee_models(p38._days[today38]["aggs"])}
+    check("38 模型费用桶含美元", any(x.get("usd") and abs(x["usd"] - 1) < 1e-9 for x in bm38.values()), bm38)
+    html38 = p38.widget_home()
+    check("38 首页组件同时显示三币种", "¥" in html38 and "$" in html38 and "积分" in html38, len(html38))
+
+    # ── 39. 勾了倍率但方案没配 rate：按谷价，不回落到旧峰价 ──
+    old39 = list(m._PEAK_PROFILES)
+    m._PEAK_PROFILES[:] = [{"name": "无倍率", "windows": [("09:00", "12:00")]}]
+    try:
+        r39 = {"name": "r", "model_match": "m", "peak_enabled": True, "use_window_rate": True,
+               "peak_profile": "无倍率", "hit_off": 1, "miss_off": 2, "out_off": 3,
+               "hit_peak": 9, "miss_peak": 9, "out_peak": 9}
+        a39, _c = m._rule_cost_ex(r39, 1_000_000, 1_000_000, 0, _dt(2026, 12, 14, 10, 30))
+        check("39 无 rate 时按谷价", round(a39, 4) == 5.0, a39)
+    finally:
+        m._PEAK_PROFILES[:] = old39
 
     ok = all(RESULTS)
     print(f"\nTOTAL {sum(RESULTS)}/{len(RESULTS)} passed")
